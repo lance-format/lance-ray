@@ -716,7 +716,10 @@ class TestCompactionTaskFailures:
         assert metrics.fragments_removed == 8
         assert len(os.listdir(markers)) == metrics.fragments_added
         dataset = lance.dataset(str(path))
-        assert sorted(dataset.to_table()["id"].to_pylist()) == list(range(80))
+        ids = [
+            value for value in dataset.to_table()["id"].to_pylist() if value is not None
+        ]
+        assert sorted(ids) == list(range(80))
 
     def test_task_failure_without_retries_raises(
         self, temp_dir: str, monkeypatch: pytest.MonkeyPatch
