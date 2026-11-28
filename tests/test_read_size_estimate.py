@@ -49,7 +49,7 @@ def _estimate(path: str, **kwargs: Any) -> int:
 
 def _file_sizes(path: str) -> int:
     return sum(
-        data_file.file_size_bytes
+        data_file.file_size_bytes or 0
         for fragment in lance.dataset(path).get_fragments()
         for data_file in fragment.data_files()
     )
@@ -168,16 +168,15 @@ class TestFileSizeFallback:
 
     def test_blob_column(self, tmp_path: Path) -> None:
         """A blob column is read back as bytes, which a sample would not show."""
-        schema = pa.schema(
-            [
-                pa.field("id", pa.int64()),
-                pa.field(
-                    "blob",
-                    pa.large_binary(),
-                    metadata={"lance-encoding:blob": "true"},
-                ),
-            ]
-        )
+        fields: list[pa.Field[Any]] = [
+            pa.field("id", pa.int64()),
+            pa.field(
+                "blob",
+                pa.large_binary(),
+                metadata={"lance-encoding:blob": "true"},
+            ),
+        ]
+        schema = pa.schema(fields)
         table = pa.table(
             {"id": [1, 2, 3], "blob": [b"a" * 1000, b"b" * 2000, b"c" * 3000]},
             schema=schema,
