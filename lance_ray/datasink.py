@@ -21,6 +21,7 @@ from .fragment import (
     write_fragment,
 )
 from .utils import (
+    APPEND_URI_NAMESPACE_CONFLICT,
     get_namespace_kwargs,
     get_or_create_namespace,
     materialize_initial_bases,
@@ -148,14 +149,8 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
             ns_location: Optional[str]
             ns_storage_options: Optional[dict[str, str]]
             if mode == "append":
-                # Append extends an already registered table, so the namespace
-                # owns the location and a caller uri could not be honored.
                 if uri is not None:
-                    raise ValueError(
-                        "For append mode, cannot provide both 'uri' and namespace "
-                        "parameters. Use either 'uri' OR "
-                        "('namespace_impl' + 'table_id')."
-                    )
+                    raise ValueError(APPEND_URI_NAMESPACE_CONFLICT)
                 ns_location, ns_storage_options = _describe_table(namespace, table_id)
             elif mode == "overwrite":
                 # For overwrite mode, try to get existing table, fallback to declare

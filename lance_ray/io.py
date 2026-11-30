@@ -18,6 +18,7 @@ from .datasink import LanceDatasink
 from .datasource import LanceDatasource
 from .fragment import prepare_fragment_write_options
 from .utils import (
+    APPEND_URI_NAMESPACE_CONFLICT,
     get_namespace_kwargs,
     has_namespace_params,
     materialize_initial_bases,
@@ -1216,10 +1217,7 @@ def _validate_write_args(
 
     # For append mode, use the same validation as read operations
     if mode == "append" and uri is not None and has_ns:
-        raise ValueError(
-            "For append mode, cannot provide both 'uri' and namespace parameters. "
-            "Use either 'uri' OR ('namespace_impl' + 'table_id')."
-        )
+        raise ValueError(APPEND_URI_NAMESPACE_CONFLICT)
 
     # Must provide at least one way to identify the dataset
     if uri is None and not has_ns:
