@@ -695,6 +695,7 @@ class TestCompactDatabase:
     def test_compact_database_two_tables_both_compacted(self, temp_dir: str) -> None:
         """compact_database compacts all tables under the given database."""
         import lance_namespace as ln
+        from lance_namespace import CreateNamespaceRequest
 
         database = ["compact_db"]
         table_names = ["table_a", "table_b"]
@@ -702,6 +703,9 @@ class TestCompactDatabase:
             target_rows_per_fragment=100,
             num_threads=1,
         )
+
+        namespace = ln.connect("dir", {"root": temp_dir})
+        namespace.create_namespace(CreateNamespaceRequest(id=database))
 
         for table_name in table_names:
             table_id = database + [table_name]
@@ -733,7 +737,6 @@ class TestCompactDatabase:
 
         from lance_namespace import DescribeTableRequest
 
-        namespace = ln.connect("dir", {"root": temp_dir})
         for table_name in table_names:
             table_id = database + [table_name]
             describe_response = namespace.describe_table(

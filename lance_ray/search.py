@@ -450,6 +450,9 @@ def _compute_vector_distances(
             "Query vector dimension does not match fallback vector column "
             f"dimension: {query_vector.shape[0]} != {matrix.shape[1]}"
         )
+    if query_vector.dtype.kind == "f" and np.isnan(query_vector).any():
+        # Lance 15 rejects such a query instead of returning no rows.
+        raise ValueError("nearest['q'] must not contain NaN")
 
     if metric in ("l2", "euclidean"):
         # Lance returns squared L2, including on the indexed search path.

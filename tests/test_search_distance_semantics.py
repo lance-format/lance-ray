@@ -194,19 +194,16 @@ def test_zero_norm_cosine_search_matches_lance(
     assert 0 not in actual["id"].to_pylist()
 
 
-@pytest.mark.parametrize(
-    "metric, nan_query",
-    [("cosine", False), ("l2", True), ("dot", True), ("cosine", True)],
-)
+@pytest.mark.parametrize("metric", ["l2", "dot", "cosine"])
 def test_nan_distance_search_matches_lance(
-    tmp_path: Path, search_pool: None, metric: str, nan_query: bool
+    tmp_path: Path, search_pool: None, metric: str
 ) -> None:
     uri = tmp_path / "nan.lance"
     lance.write_dataset(_table([0], [[float("nan"), 0.0]]), uri)
     dataset = lance.write_dataset(_table([1], [[1.0, 0.0]]), uri, mode="append")
     nearest = {
         "column": "vector",
-        "q": [float("nan") if nan_query else 1.0, 0.0],
+        "q": [1.0, 0.0],
         "k": 2,
         "metric": metric,
         "use_index": False,
@@ -216,7 +213,28 @@ def test_nan_distance_search_matches_lance(
 
     assert isinstance(actual, pa.Table)
     assert actual.equals(expected)
-    assert actual["id"].to_pylist() == ([] if nan_query else [1])
+    assert actual["id"].to_pylist() == [1]
+
+
+@pytest.mark.parametrize("metric", ["l2", "dot", "cosine"])
+def test_nan_query_is_rejected_like_lance(
+    tmp_path: Path, search_pool: None, metric: str
+) -> None:
+    uri = tmp_path / "q.lance"
+    lance.write_dataset(_table([0], [[1.0, 0.0]]), uri)
+    dataset = lance.write_dataset(_table([1], [[0.0, 1.0]]), uri, mode="append")
+    nearest = {
+        "column": "vector",
+        "q": [float("nan"), 0.0],
+        "k": 2,
+        "metric": metric,
+        "use_index": False,
+    }
+
+    with pytest.raises(pa.ArrowInvalid, match="query must not contain nulls"):
+        dataset.to_table(columns=["id", "_distance"], nearest=nearest)
+    with pytest.raises(RuntimeError, match="must not contain NaN"):
+        vector_search(dataset, nearest=nearest, columns=["id"], num_workers=2)
 
 
 @pytest.mark.parametrize("metric", ["l2", "dot"])
