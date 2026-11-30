@@ -212,7 +212,9 @@ def write_lance(
     Args:
         ds: The Ray dataset to write.
         uri: The path to the destination Lance dataset. Can only be provided together
-            with namespace parameters when creating a new dataset (mode='create' or 'overwrite').
+            with namespace parameters when creating a new dataset (mode='create' or
+            'overwrite'), where it is used as the requested table location and must
+            match the location the namespace reports.
         table_id: The table identifier as a list of strings. Must be provided together
             with namespace_impl and namespace_properties.
         schema: The schema of the dataset. If not provided, it is inferred from the data.
