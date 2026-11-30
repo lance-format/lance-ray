@@ -22,9 +22,9 @@ def _load_index_module_with_stubs() -> ModuleType:
 
     lance = ModuleType("lance")
     lance.__version__ = "6.0.0"  # type: ignore[attr-defined]
+    lance.Index = type("Index", (), {})  # type: ignore[attr-defined]
 
     lance_dataset = ModuleType("lance.dataset")
-    lance_dataset.Index = type("Index", (), {})  # type: ignore[attr-defined]
     lance_dataset.IndexConfig = type("IndexConfig", (), {})  # type: ignore[attr-defined]
     lance_dataset.LanceDataset = object  # type: ignore[attr-defined]
 
@@ -60,6 +60,25 @@ try:
     from lance_ray import index as index_mod
 except ImportError:  # pragma: no cover - environment dependent
     index_mod = _load_index_module_with_stubs()
+
+
+def test_index_module_imports_index_from_top_level_lance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pylance 15 no longer re-exports ``Index`` from ``lance.dataset``."""
+
+    lance = pytest.importorskip("lance")
+    lance_dataset = pytest.importorskip("lance.dataset")
+    monkeypatch.delattr(lance_dataset, "Index", raising=False)
+
+    spec = importlib.util.spec_from_file_location(
+        "lance_ray._index_without_dataset_index", index_mod.__file__
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert module.Index is lance.Index
 
 
 _TEMPORAL_TYPES = {
