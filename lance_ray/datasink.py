@@ -1,3 +1,4 @@
+import os
 import pickle
 from collections.abc import Iterable, Iterator
 from typing import (
@@ -7,6 +8,7 @@ from typing import (
     Optional,
     Union,
 )
+from urllib.parse import unquote, urlparse
 
 import pyarrow as pa
 from lance_namespace import DescribeTableRequest
@@ -79,6 +81,85 @@ def _describe_table(
     return describe_response.location, describe_response.storage_options
 
 
+def _normalize_location(location: str) -> str:
+    """Normalize a location so equivalent spellings compare equal.
+
+    Local paths and ``file://`` URIs are compared in normalized filesystem
+    form, so ``/tmp/t.lance``, ``file:///tmp/t.lance`` and ``/tmp/./t.lance``
+    all denote the same dataset. Every other scheme only loses a trailing
+    slash: object-store keys are literal, so a ``.`` segment is key data
+    rather than navigation and must not be collapsed.
+    """
+    parsed = urlparse(location)
+    if parsed.scheme and parsed.scheme.lower() != "file":
+        return location.rstrip("/")
+    path = unquote(parsed.path) if parsed.scheme else location
+    return os.path.normpath(path)
+
+
+def _locations_conflict(uri: Optional[str], namespace_location: Optional[str]) -> bool:
+    """Whether a caller uri and a namespace location denote different places."""
+    if uri is None or namespace_location is None:
+        return False
+    return _normalize_location(uri) != _normalize_location(namespace_location)
+
+
+def _location_conflict_error(
+    uri: Optional[str],
+    namespace_location: Optional[str],
+    table_id: list[str],
+    note: str = "",
+) -> ValueError:
+    return ValueError(
+        f"The namespace resolved table {table_id} to location "
+        f"{namespace_location!r}, which conflicts with the provided uri "
+        f"{uri!r}. Drop 'uri' to write to the namespace location, or pass a "
+        f"uri that matches it.{note}"
+    )
+
+
+def _drop_declared_table(
+    namespace: "LanceNamespace",
+    table_id: list[str],
+    namespace_location: Optional[str],
+) -> str:
+    """Undo a registration this call created; return a note if that fails."""
+    try:
+        from lance_namespace import DropTableRequest
+
+        namespace.drop_table(DropTableRequest(id=table_id))
+    except Exception as exc:
+        return (
+            f" The table was left registered at {namespace_location!r} because"
+            f" dropping it failed ({exc}); drop it before retrying without"
+            " 'uri'."
+        )
+    return ""
+
+
+def _declare_table_at_location(
+    namespace: "LanceNamespace",
+    table_id: list[str],
+    uri: Optional[str],
+) -> tuple[Optional[str], Optional[dict[str, str]]]:
+    """Declare a table, undoing the registration when the location conflicts.
+
+    A declare call registers the table before its location is known, so a
+    namespace that ignores the requested location would otherwise leave a
+    catalog entry behind and the retry suggested by the error would fail with
+    ``TableAlreadyExistsError``. Both declare calls document that error for an
+    existing table, so a success here means this call created the entry and
+    dropping it only undoes our own registration.
+    """
+    ns_location, ns_storage_options = _declare_table_with_fallback(
+        namespace, table_id, uri
+    )
+    if _locations_conflict(uri, ns_location):
+        note = _drop_declared_table(namespace, table_id, ns_location)
+        raise _location_conflict_error(uri, ns_location, table_id, note)
+    return ns_location, ns_storage_options
+
+
 def _resolve_table_location(
     uri: Optional[str],
     namespace_location: Optional[str],
@@ -89,20 +170,12 @@ def _resolve_table_location(
     Data must land where the catalog points, so a caller uri that disagrees with
     the namespace location is an error instead of a value to drop: writing to
     the uri would leave the catalog resolving to a table without data, and
-    writing to the namespace location would silently ignore the caller. A
-    trailing slash is not treated as a disagreement.
+    writing to the namespace location would silently ignore the caller.
     """
-    if uri is None:
-        return namespace_location
-    if namespace_location is None:
+    if _locations_conflict(uri, namespace_location):
+        raise _location_conflict_error(uri, namespace_location, table_id)
+    if uri is not None and namespace_location is None:
         return uri
-    if uri.rstrip("/") != namespace_location.rstrip("/"):
-        raise ValueError(
-            f"The namespace resolved table {table_id} to location "
-            f"{namespace_location!r}, which conflicts with the provided uri "
-            f"{uri!r}. Drop 'uri' to write to the namespace location, or pass a "
-            "uri that matches it."
-        )
     return namespace_location
 
 
@@ -159,12 +232,12 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
                         namespace, table_id
                     )
                 except Exception:
-                    ns_location, ns_storage_options = _declare_table_with_fallback(
+                    ns_location, ns_storage_options = _declare_table_at_location(
                         namespace, table_id, uri
                     )
             else:
                 # create mode, declare a new table at the requested location
-                ns_location, ns_storage_options = _declare_table_with_fallback(
+                ns_location, ns_storage_options = _declare_table_at_location(
                     namespace, table_id, uri
                 )
 
