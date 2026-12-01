@@ -11,7 +11,11 @@ from typing import (
 from urllib.parse import unquote, urlparse
 
 import pyarrow as pa
-from lance_namespace import DescribeTableRequest
+from lance_namespace import (
+    DescribeTableRequest,
+    TableAlreadyExistsError,
+    TableNotFoundError,
+)
 from ray.data import DataContext
 from ray.data._internal.util import _check_import
 from ray.data.datasource.datasink import Datasink, WriteResult
@@ -66,6 +70,14 @@ def _declare_table_with_fallback(
         return declare_response.location, declare_response.storage_options
     except (AttributeError, NotImplementedError):
         # Fallback for older namespace implementations without declare_table
+        if location is not None:
+            raise ValueError(
+                "This namespace implementation does not support declaring a "
+                "table at a requested location, so 'uri' cannot be validated "
+                "before registration. Omit 'uri' to let the namespace choose "
+                "the location, or use a namespace implementation that supports "
+                "'declare_table'."
+            ) from None
         from lance_namespace import CreateEmptyTableRequest
 
         create_request = CreateEmptyTableRequest(id=table_id)
@@ -77,8 +89,20 @@ def _describe_table(
     namespace: "LanceNamespace", table_id: list[str]
 ) -> tuple[Optional[str], Optional[dict[str, str]]]:
     """Return the location and storage options of an already registered table."""
-    describe_response = namespace.describe_table(DescribeTableRequest(id=table_id))
+    describe_response = namespace.describe_table(
+        DescribeTableRequest(id=table_id, check_declared=True)
+    )
     return describe_response.location, describe_response.storage_options
+
+
+def _describe_table_if_present(
+    namespace: "LanceNamespace", table_id: list[str]
+) -> Optional[tuple[Optional[str], Optional[dict[str, str]]]]:
+    """Return an existing table's metadata without mutating the namespace."""
+    try:
+        return _describe_table(namespace, table_id)
+    except TableNotFoundError:
+        return None
 
 
 def _normalize_location(location: str) -> str:
@@ -118,21 +142,21 @@ def _location_conflict_error(
     )
 
 
-def _drop_declared_table(
+def _deregister_declared_table(
     namespace: "LanceNamespace",
     table_id: list[str],
     namespace_location: Optional[str],
 ) -> str:
-    """Undo a registration this call created; return a note if that fails."""
+    """Remove a registration without deleting its data; return a failure note."""
     try:
-        from lance_namespace import DropTableRequest
+        from lance_namespace import DeregisterTableRequest
 
-        namespace.drop_table(DropTableRequest(id=table_id))
+        namespace.deregister_table(DeregisterTableRequest(id=table_id))
     except Exception as exc:
         return (
             f" The table was left registered at {namespace_location!r} because"
-            f" dropping it failed ({exc}); drop it before retrying without"
-            " 'uri'."
+            f" deregistering it failed ({exc}); inspect or remove the"
+            " registration before retrying."
         )
     return ""
 
@@ -144,18 +168,16 @@ def _declare_table_at_location(
 ) -> tuple[Optional[str], Optional[dict[str, str]]]:
     """Declare a table, undoing the registration when the location conflicts.
 
-    A declare call registers the table before its location is known, so a
-    namespace that ignores the requested location would otherwise leave a
-    catalog entry behind and the retry suggested by the error would fail with
-    ``TableAlreadyExistsError``. Both declare calls document that error for an
-    existing table, so a success here means this call created the entry and
-    dropping it only undoes our own registration.
+    A successful declare call created the registration, so a namespace that
+    ignores the requested location leaves a catalog entry behind. The namespace
+    API has no dry-run that resolves a new table's location before registration;
+    use deregistration, never drop_table, because the latter also deletes data.
     """
     ns_location, ns_storage_options = _declare_table_with_fallback(
         namespace, table_id, uri
     )
     if _locations_conflict(uri, ns_location):
-        note = _drop_declared_table(namespace, table_id, ns_location)
+        note = _deregister_declared_table(namespace, table_id, ns_location)
         raise _location_conflict_error(uri, ns_location, table_id, note)
     return ns_location, ns_storage_options
 
@@ -226,17 +248,17 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
                     raise ValueError(APPEND_URI_NAMESPACE_CONFLICT)
                 ns_location, ns_storage_options = _describe_table(namespace, table_id)
             elif mode == "overwrite":
-                # For overwrite mode, try to get existing table, fallback to declare
-                try:
-                    ns_location, ns_storage_options = _describe_table(
-                        namespace, table_id
-                    )
-                except Exception:
+                # Validate an existing registration before creating metadata.
+                existing = _describe_table_if_present(namespace, table_id)
+                if existing is None:
                     ns_location, ns_storage_options = _declare_table_at_location(
                         namespace, table_id, uri
                     )
+                else:
+                    ns_location, ns_storage_options = existing
             else:
-                # create mode, declare a new table at the requested location
+                if _describe_table_if_present(namespace, table_id) is not None:
+                    raise TableAlreadyExistsError(f"Table {table_id!r} already exists.")
                 ns_location, ns_storage_options = _declare_table_at_location(
                     namespace, table_id, uri
                 )

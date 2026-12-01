@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from typing import Any, Literal, Optional
 
 import pytest
+from lance_namespace import TableAlreadyExistsError, TableNotFoundError
 from lance_ray.datasink import LanceDatasink
 
 WriteMode = Literal["create", "append", "overwrite"]
@@ -18,8 +19,8 @@ class _NamespaceDouble:
     """Stand-in for ``LanceNamespace`` with an in-memory table registry.
 
     Mirrors the two contract details the datasink relies on: declaring a table
-    registers it and fails when it is already registered, and ``drop_table``
-    removes that registration again.
+    registers it and fails when it is already registered, and
+    ``deregister_table`` removes that registration without deleting data.
     """
 
     def __init__(
@@ -30,19 +31,19 @@ class _NamespaceDouble:
         declare: Optional[TableInfo] = None,
         echo_declare_location: bool = False,
         supports_declare: bool = True,
-        drop_error: Optional[Exception] = None,
+        deregister_error: Optional[Exception] = None,
     ) -> None:
         self.describe_requests: list[Any] = []
         self.declare_requests: list[Any] = []
         self.create_empty_requests: list[Any] = []
-        self.drop_requests: list[Any] = []
+        self.deregister_requests: list[Any] = []
         self.registered: dict[tuple[str, ...], Optional[str]] = {}
         self._describe = describe
         self._describe_error = describe_error
         self._declare = declare
         self._echo_declare_location = echo_declare_location
         self._supports_declare = supports_declare
-        self._drop_error = drop_error
+        self._deregister_error = deregister_error
 
     def _declared_info(self) -> TableInfo:
         if self._declare is not None:
@@ -64,7 +65,8 @@ class _NamespaceDouble:
         self.describe_requests.append(request)
         if self._describe_error is not None:
             raise self._describe_error
-        assert self._describe is not None, "test did not configure a described table"
+        if self._describe is None:
+            raise TableNotFoundError(f"Table {list(request.id)!r} not found")
         return SimpleNamespace(
             location=self._describe[0], storage_options=self._describe[1]
         )
@@ -80,12 +82,15 @@ class _NamespaceDouble:
         self.create_empty_requests.append(request)
         return self._register(request)
 
-    def drop_table(self, request: Any) -> SimpleNamespace:
-        self.drop_requests.append(request)
-        if self._drop_error is not None:
-            raise self._drop_error
+    def deregister_table(self, request: Any) -> SimpleNamespace:
+        self.deregister_requests.append(request)
+        if self._deregister_error is not None:
+            raise self._deregister_error
         self.registered.pop(tuple(request.id), None)
         return SimpleNamespace(location=None)
+
+    def drop_table(self, request: Any) -> SimpleNamespace:
+        raise AssertionError("drop_table deletes data and must not be called")
 
 
 def _install_namespace(
@@ -131,7 +136,7 @@ def test_create_declares_table_at_provided_uri(
     assert len(namespace.declare_requests) == 1
     assert namespace.declare_requests[0].id == TABLE_ID
     assert namespace.declare_requests[0].location == "s3://bucket-a/orders.lance"
-    assert namespace.describe_requests == []
+    assert len(namespace.describe_requests) == 1
 
 
 def test_create_merges_namespace_storage_options(
@@ -189,7 +194,7 @@ def test_create_accepts_equivalent_locations(
     sink = _make_sink(uri, "create")
 
     assert sink.uri == namespace_location
-    assert namespace.drop_requests == []
+    assert namespace.deregister_requests == []
     assert tuple(TABLE_ID) in namespace.registered
 
 
@@ -213,10 +218,11 @@ def test_create_rejects_different_locations(
     with pytest.raises(ValueError, match="conflicts with the provided uri"):
         _make_sink(uri, "create")
 
-    # The declare call already registered the table, so it must be undone.
+    # A new table's location is only known after declare, so undo it without
+    # deleting any data.
     assert namespace.registered == {}
-    assert len(namespace.drop_requests) == 1
-    assert namespace.drop_requests[0].id == TABLE_ID
+    assert len(namespace.deregister_requests) == 1
+    assert namespace.deregister_requests[0].id == TABLE_ID
 
 
 def test_rejected_create_can_be_retried_without_uri(
@@ -235,13 +241,13 @@ def test_rejected_create_can_be_retried_without_uri(
     assert namespace.registered == {tuple(TABLE_ID): "s3://bucket-b/orders.lance"}
 
 
-def test_conflicting_create_reports_undroppable_registration(
+def test_conflicting_create_reports_underegisterable_registration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failed undo is reported instead of hiding the leftover entry."""
     namespace = _NamespaceDouble(
         declare=("s3://bucket-b/orders.lance", None),
-        drop_error=RuntimeError("access denied"),
+        deregister_error=RuntimeError("access denied"),
     )
     _install_namespace(monkeypatch, namespace)
 
@@ -263,35 +269,48 @@ def test_create_without_uri_uses_namespace_location(
     assert namespace.declare_requests[0].location is None
 
 
-def test_create_empty_table_fallback_uses_provided_uri(
+def test_create_existing_table_fails_before_registration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``create_empty_table`` cannot request a location, so the URI wins."""
+    """Describe catches an existing table without creating more metadata."""
+    namespace = _NamespaceDouble(describe=("s3://bucket-a/orders.lance", None))
+    _install_namespace(monkeypatch, namespace)
+
+    with pytest.raises(TableAlreadyExistsError, match="already exists"):
+        _make_sink("s3://bucket-a/orders.lance", "create")
+
+    assert namespace.declare_requests == []
+    assert namespace.deregister_requests == []
+
+
+def test_create_empty_table_fallback_without_uri(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The legacy fallback remains available when no location is requested."""
     namespace = _NamespaceDouble(declare=(None, None), supports_declare=False)
     _install_namespace(monkeypatch, namespace)
 
-    sink = _make_sink("/tmp/orders.lance", "create")
+    sink = _make_sink(None, "create")
 
-    assert sink.uri == "/tmp/orders.lance"
+    assert sink.uri is None
     assert namespace.declare_requests == []
     assert len(namespace.create_empty_requests) == 1
     assert namespace.create_empty_requests[0].id == TABLE_ID
 
 
-def test_create_empty_table_fallback_drops_conflicting_registration(
+def test_create_empty_table_fallback_rejects_uri_before_registration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The legacy declare path registers too, so it needs the same undo."""
-    namespace = _NamespaceDouble(
-        declare=("s3://bucket-b/orders.lance", None), supports_declare=False
-    )
+    """Without a location field, the requested location cannot be validated."""
+    namespace = _NamespaceDouble(supports_declare=False)
     _install_namespace(monkeypatch, namespace)
 
-    with pytest.raises(ValueError, match="conflicts with the provided uri"):
+    with pytest.raises(ValueError, match="cannot be validated before registration"):
         _make_sink("s3://bucket-a/orders.lance", "create")
 
     assert namespace.registered == {}
-    assert len(namespace.drop_requests) == 1
+    assert namespace.create_empty_requests == []
+    assert namespace.deregister_requests == []
 
 
 def test_overwrite_keeps_registered_location(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -341,14 +360,15 @@ def test_overwrite_rejects_uri_conflicting_with_registered_location(
         _make_sink("s3://bucket-a/orders.lance", "overwrite")
 
     # Describing an existing table registered nothing, so there is nothing to undo.
-    assert namespace.drop_requests == []
+    assert namespace.declare_requests == []
+    assert namespace.deregister_requests == []
 
 
 def test_overwrite_declares_at_uri_when_table_is_unregistered(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     namespace = _NamespaceDouble(
-        describe_error=RuntimeError("table not found"),
+        describe_error=TableNotFoundError("table not found"),
         echo_declare_location=True,
     )
     _install_namespace(monkeypatch, namespace)
