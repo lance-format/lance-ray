@@ -542,8 +542,9 @@ def _handle_fragment(
         fragment = lance_ds.get_fragment(fragment_id)
         if fragment is None:
             raise ValueError(f"Fragment {fragment_id} does not exist in {uri}")
-        fragment_meta, schema = fragment.merge_columns(
-            transform, read_columns, batch_size, reader_schema
+        fragment_meta, schema = cast(
+            "tuple[Any, Any]",
+            fragment.merge_columns(transform, read_columns, batch_size, reader_schema),
         )
         return pickle.dumps(fragment_meta), pickle.dumps(schema)
 
@@ -763,7 +764,10 @@ def _fill_null_fragment(
     fragment = local_ds.get_fragment(frag_id)
     if fragment is None:
         raise ValueError(f"Fragment {frag_id} not found in Lance dataset at {uri}")
-    return fragment.merge_columns(null_udf, columns=None, batch_size=batch_size)
+    return cast(
+        "tuple[Any, Any]",
+        fragment.merge_columns(null_udf, columns=None, batch_size=batch_size),
+    )
 
 
 def add_columns_from(
@@ -1061,8 +1065,9 @@ def merge_columns_from(
                 new_data_schema,
                 new_data.to_batches(max_chunksize=_batch_size),
             )
-            fragment_meta, result_schema = fragment.merge_columns(
-                reader, columns=None, batch_size=_batch_size
+            fragment_meta, result_schema = cast(
+                "tuple[Any, Any]",
+                fragment.merge_columns(reader, columns=None, batch_size=_batch_size),
             )
         elif new_data.num_rows < frag_row_count:
             raise ValueError(

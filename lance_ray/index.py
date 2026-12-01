@@ -18,8 +18,9 @@ from typing import Any, Literal, Optional, TypeAlias, cast, get_args
 import lance
 import pyarrow as pa
 import ray
+from lance import Index
 from lance.bitmap import Bitmap
-from lance.dataset import Index, IndexConfig, LanceDataset
+from lance.dataset import IndexConfig, LanceDataset
 from lance.indices import IndicesBuilder
 from packaging import version
 from ray.exceptions import ActorUnavailableError
