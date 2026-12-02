@@ -77,8 +77,10 @@ def test_add_columns_blob_payloads(tmp_path: Path, declared_schema: bool) -> Non
     schema = pa.schema(fields)
 
     def enrich(batch: pa.RecordBatch) -> pa.RecordBatch:
-        assert 0 < batch.num_rows <= 2
-        assert pa.types.is_large_binary(batch.column("blob").type)
+        if not 0 < batch.num_rows <= 2:
+            raise ValueError("Expected one or two rows per transform batch")
+        if not pa.types.is_large_binary(batch.column("blob").type):
+            raise TypeError("Expected large_binary Blob payloads")
         return pa.RecordBatch.from_arrays(
             [batch.column("blob"), batch.column("_rowid")], schema=schema
         )
