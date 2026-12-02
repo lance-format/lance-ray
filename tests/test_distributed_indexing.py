@@ -1,10 +1,14 @@
 """Test cases for lance_ray.indexing module."""
 
+import json
+import os
 import random
 import tempfile
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock, patch
 
 import lance
 import lance_ray as lr
@@ -15,6 +19,7 @@ import ray
 from lance_ray.search import _scanner_accepts_index_segments
 from packaging import version
 from ray.data import Dataset
+from ray.util.multiprocessing import Pool
 
 import pandas as pd
 
@@ -1578,6 +1583,445 @@ class TestDistributedScalarSegmentIndexes:
 
 class TestOptimizeIndices:
     """Test cases for optimize_indices (incremental index optimization)."""
+
+    @pytest.mark.parametrize(
+        ("uri", "expected"),
+        [
+            ("C:\\data\\mixed.lance", "C:\\data\\mixed.lance"),
+            ("\\\\server\\share\\mixed.lance", "\\\\server\\share\\mixed.lance"),
+            ("s3://bucket/mixed.lance", "s3://bucket/mixed.lance"),
+            ("file:///tmp/mixed.lance", "file:///tmp/mixed.lance"),
+        ],
+    )
+    def test_worker_uri_preserves_uri_and_windows_paths(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        uri: str,
+        expected: str,
+    ) -> None:
+        monkeypatch.setattr("os.name", "nt")
+        monkeypatch.setattr("os.path.abspath", lambda path: path)
+
+        assert lr.index._worker_uri(uri) == expected
+
+    def test_worker_requests_vended_namespace_credentials(self) -> None:
+        table_id = ["custom", "demo", "index_test"]
+        vended_options = {
+            "access_key_id": "temporary",
+            "secret_access_key": "temporary-secret",
+            "session_token": "temporary-token",
+        }
+        namespace = Mock()
+        namespace.describe_table.return_value = Mock(storage_options=vended_options)
+
+        with patch(
+            "lance_ray.index.get_or_create_namespace",
+            return_value=namespace,
+        ):
+            resolved = lr.index._vendor_optimization_worker_storage_options(
+                "rest",
+                {"uri": "https://namespace.example.com"},
+                table_id,
+            )
+
+        assert resolved == vended_options
+        assert resolved is not vended_options
+        request = namespace.describe_table.call_args.args[0]
+        assert request.id == table_id
+        assert request.vend_credentials is True
+
+    def test_vended_credentials_override_static_options(self) -> None:
+        resolved = lr.index._merge_optimization_worker_storage_options(
+            {
+                "static_only": "preserved",
+                "shared": "driver-static",
+            },
+            {
+                "shared": "worker-vended",
+                "AWS_ACCESS_KEY_ID": "temporary",
+            },
+        )
+        assert resolved == {
+            "static_only": "preserved",
+            "shared": "worker-vended",
+            "AWS_ACCESS_KEY_ID": "temporary",
+        }
+
+    @pytest.mark.parametrize(
+        "storage_options",
+        [
+            None,
+            {},
+            {
+                "static_marker": "caller-static-option-must-reach-ray-workers",
+                "shared": "driver-static-value",
+            },
+        ],
+        ids=["none", "empty", "static"],
+    )
+    def test_real_build_and_merge_workers_vend_fresh_credentials(
+        self,
+        tmp_path: Path,
+        storage_options: dict[str, str] | None,
+    ) -> None:
+        from _ray_test_support import (
+            _DRIVER_CREDENTIAL_SENTINEL,
+            _WORKER_CREDENTIAL_SENTINEL,
+        )
+
+        uri = str(tmp_path / "worker-vended-credentials.lance")
+        ds = lance.write_dataset(pa.table({"id": range(8)}), uri)
+        ds.create_scalar_index("id", "BTREE", name="id_idx")
+        appended = lance.write_dataset(
+            pa.table({"id": range(8, 16)}),
+            uri,
+            mode="append",
+            max_rows_per_file=8,
+        )
+        marker_dir = tmp_path / "namespace-calls"
+        marker_dir.mkdir()
+        original_map = Pool.map
+        original_starmap = Pool.starmap
+
+        def assert_isolated_task(
+            fn: Any,
+            values: Any,
+            kwargs: dict[str, Any],
+        ) -> None:
+            serialized_task = ray.cloudpickle.dumps((fn, values, kwargs))
+            assert _DRIVER_CREDENTIAL_SENTINEL.encode() not in serialized_task
+            assert _WORKER_CREDENTIAL_SENTINEL.encode() not in serialized_task
+            if storage_options and "static_marker" in storage_options:
+                assert storage_options["static_marker"].encode() in serialized_task
+
+        def inspect_map(pool: Any, fn: Any, values: Any, **kwargs: Any) -> Any:
+            assert_isolated_task(fn, values, kwargs)
+            return original_map(pool, fn, values, **kwargs)
+
+        def inspect_starmap(pool: Any, fn: Any, values: Any, **kwargs: Any) -> Any:
+            assert_isolated_task(fn, values, kwargs)
+            return original_starmap(  # type: ignore[no-untyped-call]
+                pool,
+                fn,
+                values,
+                **kwargs,
+            )
+
+        with (
+            patch.object(Pool, "map", autospec=True, side_effect=inspect_map),
+            patch.object(
+                Pool,
+                "starmap",
+                autospec=True,
+                side_effect=inspect_starmap,
+            ) as merge_calls,
+        ):
+            updated = lr.optimize_indices(
+                namespace_impl=(
+                    "_ray_test_support.CredentialVendingProcessRecordingNamespace"
+                ),
+                namespace_properties={
+                    "dataset_uri": uri,
+                    "marker_dir": str(marker_dir),
+                },
+                table_id=["custom", "demo", "worker-vending"],
+                indices=["id_idx"],
+                num_workers=1,
+                max_rows_per_task=8,
+                storage_options=storage_options,
+            )
+
+        merge_calls.assert_called_once()
+        namespace_calls = [
+            json.loads(marker.read_text(encoding="utf-8"))
+            for marker in marker_dir.glob("*.namespace-call.json")
+        ]
+        worker_vending_calls = [
+            call
+            for call in namespace_calls
+            if call["pid"] != os.getpid() and call["vend_credentials"] is True
+        ]
+        assert len(worker_vending_calls) >= 2
+        assert all(
+            call["table_id"] == ["custom", "demo", "worker-vending"]
+            for call in worker_vending_calls
+        )
+
+        worker_opens = [
+            json.loads(marker.read_text(encoding="utf-8"))
+            for marker in marker_dir.glob("*.worker-open.json")
+        ]
+        assert {call["operation"] for call in worker_opens} == {"build", "merge"}
+        assert all(call["pid"] != os.getpid() for call in worker_opens)
+        expected_worker_options = {
+            "AWS_ACCESS_KEY_ID": _WORKER_CREDENTIAL_SENTINEL,
+            "shared": "worker-vended-value",
+        }
+        if storage_options and "static_marker" in storage_options:
+            expected_worker_options["static_marker"] = storage_options["static_marker"]
+        for call in worker_opens:
+            assert call["storage_options"] == expected_worker_options
+
+        reopened = lance.dataset(uri)
+        assert reopened.version == updated.version == appended.version + 1
+        assert reopened.stats.index_stats("id_idx")["num_unindexed_rows"] == 0
+
+    @pytest.fixture
+    def incremental_rows(self) -> pa.Table:
+        vectors = np.random.default_rng(42).random((512, 8), dtype=np.float32)
+        return pa.table(
+            {
+                "id": range(512),
+                "category": pa.array(np.arange(512) % 4),
+                "vector": pa.FixedSizeListArray.from_arrays(
+                    pa.array(vectors.ravel()), 8
+                ),
+            }
+        )
+
+    @pytest.mark.parametrize("relative_uri", ["~root/mixed.lance", "./~/mixed.lance"])
+    def test_ray_updates_vector_and_scalar_indices_in_one_commit(
+        self,
+        tmp_path: Path,
+        incremental_rows: pa.Table,
+        monkeypatch: pytest.MonkeyPatch,
+        relative_uri: str,
+    ) -> None:
+        # Lance keeps ~username and an explicitly relative ./~ directory literal.
+        uri = str(tmp_path / relative_uri)
+        ds = lance.write_dataset(incremental_rows.slice(0, 256), uri)
+        ds.create_index("vector", "IVF_FLAT", num_partitions=2, name="vec_idx")
+        ds.create_scalar_index("id", "BTREE", name="id_idx")
+        ds.create_scalar_index("category", "BITMAP", name="category_idx")
+        ds = lance.write_dataset(
+            incremental_rows.slice(256), uri, mode="append", max_rows_per_file=64
+        )
+
+        monkeypatch.chdir(tmp_path)
+        # Observe the two submissions while letting the real Ray pool execute them.
+        with (
+            patch.object(Pool, "map", autospec=True, side_effect=Pool.map) as builds,
+            patch.object(
+                Pool, "starmap", autospec=True, side_effect=Pool.starmap
+            ) as merges,
+        ):
+            updated = lr.optimize_indices(
+                relative_uri,
+                indices=["vec_idx", "id_idx"],
+                num_workers=2,
+                ray_remote_args={"num_cpus": 1},
+                num_indices_to_merge=0,
+                max_rows_per_task=64,
+                max_rows_per_segment=128,
+            )
+        builds.assert_called_once()
+        merges.assert_called_once()
+        assert Counter(
+            task.index_name for task in builds.call_args_list[0].args[2]
+        ) == {
+            "vec_idx": 4,
+            "id_idx": 4,
+        }
+        assert len(merges.call_args_list[0].args[2]) == 4
+
+        reopened = lance.dataset(uri)
+        assert reopened.version == updated.version == ds.version + 1
+        indices = {index.name: index for index in reopened.describe_indices()}
+        for name in ("vec_idx", "id_idx"):
+            stats = reopened.stats.index_stats(name)
+            assert stats["num_indexed_rows"] == 512
+            assert stats["num_unindexed_rows"] == 0
+            assert {tuple(seg.fragment_ids) for seg in indices[name].segments} == {
+                (0,),
+                (1, 2),
+                (3, 4),
+            }
+        assert reopened.stats.index_stats("category_idx")["num_unindexed_rows"] == 256
+
+        target = 450
+        scalar = reopened.scanner(columns=["id"], filter=f"id = {target}")
+        assert "id_idx" in scalar.explain_plan()
+        assert scalar.to_table()["id"].to_pylist() == [target]
+        nearest = reopened.to_table(
+            columns=["id"],
+            nearest={
+                "column": "vector",
+                "q": incremental_rows["vector"][target].as_py(),
+                "k": 1,
+            },
+            fast_search=True,
+        )
+        assert nearest["id"].to_pylist() == [target]
+
+    @pytest.mark.parametrize("num_workers", [None, 2], ids=["local", "ray"])
+    def test_managed_namespace_registers_optimized_version(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, num_workers: int | None
+    ) -> None:
+        from lance.namespace import DirectoryNamespace
+        from lance_ray.utils import get_or_create_namespace
+
+        properties = {
+            "root": str(tmp_path / "catalog"),
+            "manifest_enabled": "true",
+            "table_version_tracking_enabled": "true",
+            "ops_metrics_enabled": "true",
+        }
+        catalog = get_or_create_namespace("dir", properties)
+        assert isinstance(catalog, DirectoryNamespace)
+        table_id = ["items"]
+        ds = lance.write_dataset(
+            pa.table({"id": [1, 2]}), namespace_client=catalog, table_id=table_id
+        )
+        ds.create_scalar_index("id", "BTREE", name="by_id")
+        ds = lance.write_dataset(
+            pa.table({"id": [3, 4]}),
+            namespace_client=catalog,
+            table_id=table_id,
+            mode="append",
+            max_rows_per_file=1,
+        )
+        before = catalog.retrieve_ops_metrics()["create_table_version"]
+        # The Ray workers must resolve this root in the driver's working directory.
+        monkeypatch.chdir(tmp_path)
+        updated = lr.optimize_indices(
+            namespace_impl="dir",
+            namespace_properties=(
+                properties if num_workers is None else {**properties, "root": "catalog"}
+            ),
+            table_id=table_id,
+            indices=["by_id"],
+            max_rows_per_task=1,
+            num_workers=num_workers,
+        )
+        assert catalog.retrieve_ops_metrics()["create_table_version"] == before + 1
+        reopened = lance.dataset(
+            namespace_client=DirectoryNamespace(**properties), table_id=table_id
+        )
+        assert reopened.version == updated.version == ds.version + 1
+        assert reopened.stats.index_stats("by_id")["num_unindexed_rows"] == 0
+
+    @pytest.mark.parametrize("num_workers", [None, 2], ids=["local", "ray"])
+    def test_namespace_properties_reconnect_in_each_process(
+        self, tmp_path: Path, num_workers: int | None
+    ) -> None:
+        uri = str(tmp_path / "namespace-properties.lance")
+        ds = lance.write_dataset(pa.table({"id": range(16)}), uri)
+        ds.create_scalar_index("id", "BTREE", name="by_id")
+        ds = lance.write_dataset(
+            pa.table({"id": range(16, 28)}),
+            uri,
+            mode="append",
+            max_rows_per_file=2,
+        )
+        marker_dir = tmp_path / "namespace-marker-dir"
+        marker_dir.mkdir()
+
+        updated = lr.optimize_indices(
+            namespace_impl="_ray_test_support.ProcessRecordingNamespace",
+            namespace_properties={
+                "dataset_uri": uri,
+                "marker_dir": str(marker_dir),
+            },
+            table_id=["catalog", "items"],
+            indices=["by_id"],
+            num_workers=num_workers,
+            max_rows_per_task=2,
+        )
+
+        reopened = lance.dataset(uri)
+        assert reopened.version == updated.version == ds.version + 1
+        assert reopened.stats.index_stats("by_id")["num_unindexed_rows"] == 0
+        namespace_pids = {
+            int(marker.name.split(".", maxsplit=1)[0])
+            for marker in marker_dir.glob("*.namespace-init")
+        }
+        if num_workers is None:
+            assert namespace_pids == {os.getpid()}
+        else:
+            assert os.getpid() in namespace_pids
+            assert len(namespace_pids) > 1
+
+    def test_uri_and_namespace_are_exclusive(self, tmp_path: Path) -> None:
+        uri = str(tmp_path / "exclusive.lance")
+        lance.write_dataset(pa.table({"id": [1]}), uri)
+        with pytest.raises(ValueError, match="Cannot provide both"):
+            lr.optimize_indices(
+                uri,
+                namespace_impl="dir",
+                namespace_properties={"root": str(tmp_path)},
+                table_id=["items"],
+            )
+
+    def test_ray_uses_relative_location_from_custom_namespace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        ds = lance.write_dataset(pa.table({"id": [1, 2]}), "relative.lance")
+        ds.create_scalar_index("id", "BTREE", name="by_id")
+        ds = lance.write_dataset(
+            pa.table({"id": [3, 4]}), ds, mode="append", max_rows_per_file=1
+        )
+        updated = lr.optimize_indices(
+            namespace_impl="_ray_test_support.RelativeLocationNamespace",
+            table_id=["items"],
+            indices=["by_id"],
+            num_workers=2,
+            max_rows_per_task=1,
+        )
+        reopened = lance.dataset("relative.lance")
+        assert reopened.version == updated.version == ds.version + 1
+        assert reopened.stats.index_stats("by_id")["num_unindexed_rows"] == 0
+
+    def test_ray_consolidates_existing_segments_without_build_tasks(
+        self, tmp_path: Path, incremental_rows: pa.Table
+    ) -> None:
+        uri = str(tmp_path / "consolidate.lance")
+        ds = lance.write_dataset(incremental_rows.slice(0, 256), uri)
+        ds.create_index("vector", "IVF_FLAT", num_partitions=2, name="vec_idx")
+        for start in (256, 320):
+            ds = lance.write_dataset(
+                incremental_rows.slice(start, 64), uri, mode="append"
+            )
+            ds.optimize.optimize_indices(num_indices_to_merge=0)
+        ds = lance.write_dataset(incremental_rows.slice(384), uri, mode="append")
+
+        with pytest.raises(ValueError, match="num_indices_to_merge"):
+            lr.optimize_indices(
+                uri,
+                indices=["vec_idx"],
+                num_workers=2,
+                max_rows_to_consolidate=128,
+                num_indices_to_merge=1,
+            )
+        updated = lr.optimize_indices(
+            uri, indices=["vec_idx"], num_workers=2, max_rows_to_consolidate=128
+        )
+
+        assert updated.version == ds.version + 1
+        (index,) = updated.describe_indices()
+        assert {tuple(seg.fragment_ids) for seg in index.segments} == {(0,), (1, 2)}
+        assert updated.stats.index_stats("vec_idx")["num_unindexed_rows"] == 128
+
+    def test_ray_merge_failure_leaves_both_indices_unpublished(
+        self, tmp_path: Path, incremental_rows: pa.Table
+    ) -> None:
+        uri = str(tmp_path / "failed_merge.lance")
+        ds = lance.write_dataset(incremental_rows.slice(0, 16), uri)
+        ds.create_scalar_index("id", "BTREE", name="id_idx")
+        ds.create_scalar_index("category", "BITMAP", name="category_idx")
+        ds = lance.write_dataset(incremental_rows.slice(16, 8), uri, mode="append")
+
+        # Both indices finish their real Ray builds before the merge stage fails.
+        with (
+            patch.object(Pool, "starmap", side_effect=RuntimeError("merge failed")),
+            pytest.raises(RuntimeError, match="merge failed"),
+        ):
+            lr.optimize_indices(uri, indices=["id_idx", "category_idx"], num_workers=2)
+
+        reopened = lance.dataset(uri)
+        assert reopened.version == ds.version
+        for name in ("id_idx", "category_idx"):
+            assert reopened.stats.index_stats(name)["num_unindexed_rows"] == 8
 
     def test_optimize_indices_uri_required(self) -> None:
         """optimize_indices raises ValueError when neither uri nor namespace provided."""

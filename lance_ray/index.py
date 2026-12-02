@@ -9,11 +9,12 @@ import os
 import time
 import uuid
 from bisect import bisect_left
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Callable
 from heapq import heappop, heappush
 from itertools import accumulate
 from typing import Any, Literal, Optional, TypeAlias, cast, get_args
+from urllib.parse import urlsplit
 
 import lance
 import pyarrow as pa
@@ -28,8 +29,9 @@ from ray.exceptions import ActorUnavailableError
 from .field_path import resolve_arrow_field_path, resolve_dataset_field_path
 from .utils import (
     get_namespace_kwargs,
-    has_namespace_params,
+    get_or_create_namespace,
     resolve_namespace_table,
+    resolve_namespace_table_for_open,
     validate_uri_or_namespace,
 )
 
@@ -1782,13 +1784,95 @@ def create_index(
     return updated_dataset
 
 
+class _DefaultMergeCount(int):
+    """Distinguish the default of 1 from a caller explicitly selecting one segment."""
+
+
+_DEFAULT_MERGE_COUNT = _DefaultMergeCount(1)
+
+
+def _worker_uri(uri: str) -> str:
+    """Resolve local paths on the driver using Lance's tilde semantics."""
+    path = os.fspath(uri)
+    if os.name == "nt" and (
+        (len(path) >= 2 and path[0].isalpha() and path[1] == ":")
+        or path.startswith(("\\\\", "//"))
+    ):
+        return os.path.abspath(path)
+    if urlsplit(path).scheme:
+        return path
+    if path == "~" or path.startswith(("~/", f"~{os.sep}")):
+        path = os.path.expanduser(path)
+    return os.path.abspath(path)
+
+
+def _open_optimize_dataset(
+    location: str,
+    version: int | None,
+    storage_options: dict[str, str] | None,
+    namespace_impl: Optional[str],
+    namespace_properties: Optional[dict[str, str]],
+    table_id: Optional[list[str]],
+    managed_versioning: bool,
+) -> LanceDataset:
+    """Open the planned dataset with a process-local namespace client."""
+    return LanceDataset(
+        location,
+        version=version,
+        storage_options=storage_options,
+        namespace_client_managed_versioning=managed_versioning,
+        **get_namespace_kwargs(
+            namespace_impl,
+            namespace_properties,
+            table_id,
+        ),
+    )
+
+
+def _vendor_optimization_worker_storage_options(
+    namespace_impl: Optional[str],
+    namespace_properties: Optional[dict[str, str]],
+    table_id: Optional[list[str]],
+) -> dict[str, str] | None:
+    """Request fresh storage credentials inside the worker process."""
+    if table_id is None:
+        return None
+    namespace = get_or_create_namespace(namespace_impl, namespace_properties)
+    if namespace is None:
+        return None
+
+    from lance_namespace import DescribeTableRequest
+
+    response = namespace.describe_table(
+        DescribeTableRequest(id=table_id, vend_credentials=True)
+    )
+    return dict(response.storage_options) if response.storage_options else None
+
+
+def _merge_optimization_worker_storage_options(
+    static_options: dict[str, str] | None,
+    vended_options: dict[str, str] | None,
+) -> dict[str, str] | None:
+    """Layer fresh worker credentials over caller-provided storage options."""
+    merged = {
+        **(static_options or {}),
+        **(vended_options or {}),
+    }
+    return merged if merged else None
+
+
 def optimize_indices(
     uri: Optional[str] = None,
     *,
     table_id: Optional[list[str]] = None,
     indices: Optional[list[str]] = None,
-    num_indices_to_merge: int = 1,
+    num_indices_to_merge: int | None = _DEFAULT_MERGE_COUNT,
     retrain: bool = False,
+    num_workers: Optional[int] = None,
+    ray_remote_args: Optional[dict[str, Any]] = None,
+    max_rows_per_task: Optional[int] = None,
+    max_rows_per_segment: Optional[int] = None,
+    max_rows_to_consolidate: Optional[int] = None,
     storage_options: Optional[dict[str, str]] = None,
     namespace_impl: Optional[str] = None,
     namespace_properties: Optional[dict[str, str]] = None,
@@ -1803,40 +1887,42 @@ def optimize_indices(
     retraining but may have less accuracy if the new data has different
     patterns.
 
-    Delegates to ``dataset.optimize.optimize_indices()`` from the lance library.
+    With Ray workers, Lance plans all selected indices at one snapshot. Workers
+    build segments, then run each merge group, and the driver commits once.
 
     Args:
-        uri: The URI of the Lance dataset. Either uri OR
-            (namespace_impl + table_id) must be provided.
-        table_id: The table identifier as a list of strings. Must be provided
-            together with namespace_impl.
-        indices: Optional list of index names to optimize. If None, all indices
-            on the dataset are optimized. Passed to lance as ``index_names``.
-            When the dataset has both scalar and vector columns, specifying
-            only the index names you need (e.g. ``["label_btree"]``) can avoid
-            internal errors on list/vector fields in some lance versions.
-            If you still get an error about ``vector.item`` / ``List(Float64)``,
-            this is a known lance bug: use a dataset with only scalar columns
-            for scalar index optimization until lance fixes it.
-        num_indices_to_merge: Number of delta indices to merge (default 1).
-            If set to 0, a new delta index will be created instead of merging.
-        retrain: If True, retrain the whole index from current data; all indices
-            are merged into one and ``num_indices_to_merge`` is ignored.
-            Use when data distribution has changed significantly (default False).
+        uri: The URI of the Lance dataset. Either this or the namespace
+            parameters must be provided.
+        table_id: The table identifier as a list of strings.
+        indices: Existing index names to optimize together, including scalar
+            and vector indices. If omitted, Lance selects all eligible indices.
+        num_indices_to_merge: Number of existing segments to consider for
+            merging. Defaults to 1 for ordinary updates. Set to 0 to append a
+            vector delta. Omit when using ``max_rows_to_consolidate``.
+        retrain: Retrain the index from current data (default False).
+        num_workers: Maximum size for a new Ray Pool. If omitted, use Lance's
+            in-process optimizer.
+        ray_remote_args: Ray options for a newly created Pool, such as
+            ``{"num_cpus": 1}``. Requires ``num_workers``.
+        max_rows_per_task: Target rows per build task, in whole fragments.
+        max_rows_per_segment: Target rows per output segment.
+        max_rows_to_consolidate: Row budget for merging existing vector
+            segments, leaving new fragments for the next incremental update.
         storage_options: Storage options for the dataset.
         namespace_impl: The namespace implementation type (e.g., "rest", "dir").
             Used together with table_id for resolving the dataset location.
         namespace_properties: Properties for connecting to the namespace.
-        **kwargs: Additional arguments passed through to the underlying
-            ``DatasetOptimizer.optimize_indices`` API.
+            The driver and each Ray worker construct their own process-local
+            namespace client from these properties.
+        **kwargs: Additional Lance index optimization options.
 
     Returns:
         The Lance dataset instance (optimization is applied in-place on storage).
 
     Raises:
         ValueError: If input parameters are invalid.
-        RuntimeError: If optimize_indices is not supported by the current
-            lance version or if the operation fails.
+        RuntimeError: If the local Lance optimizer is unavailable.
+        TimeoutError: If a new Ray Pool's workers do not start within 120 seconds.
 
     Example:
         >>> import lance_ray
@@ -1844,73 +1930,160 @@ def optimize_indices(
         >>> ds = lance_ray.optimize_indices(
         ...     "path/to/dataset",
         ...     indices=["vec_idx", "scalar_idx"],
-        ...     num_indices_to_merge=2,
+        ...     num_workers=4,
+        ...     max_rows_per_task=100_000,
+        ... )
+        >>> ds = lance_ray.optimize_indices(
+        ...     namespace_impl="rest",
+        ...     namespace_properties={"uri": "https://namespace.example.com"},
+        ...     table_id=["catalog", "table"],
+        ...     indices=["vec_idx", "scalar_idx"],
+        ...     num_workers=4,
         ... )
     """
     logger.info(
-        "Starting optimize_indices: uri=%s, indices=%s, num_indices_to_merge=%s, retrain=%s",
+        "Starting optimize_indices: uri=%s, indices=%s, num_workers=%s",
         uri if uri else "(from namespace)",
         indices,
-        num_indices_to_merge,
-        retrain,
+        num_workers,
     )
     validate_uri_or_namespace(uri, namespace_impl, table_id)
+    if num_workers is not None and num_workers <= 0:
+        raise ValueError(f"num_workers must be positive, got {num_workers}")
+    if ray_remote_args is not None and num_workers is None:
+        raise ValueError("ray_remote_args requires num_workers")
+    # Ray workers can have a different working directory from the driver.
+    if (
+        num_workers is not None
+        and namespace_impl == "dir"
+        and namespace_properties
+        and "root" in namespace_properties
+    ):
+        namespace_properties = {
+            **namespace_properties,
+            "root": _worker_uri(namespace_properties["root"]),
+        }
 
-    resolve_from_namespace = uri is None and has_namespace_params(
-        namespace_impl, table_id
+    location, merged_options, managed_versioning = resolve_namespace_table_for_open(
+        uri,
+        storage_options,
+        namespace_impl,
+        namespace_properties,
+        table_id,
     )
-    uri, merged_storage_options = resolve_namespace_table(
-        uri, storage_options, namespace_impl, namespace_properties, table_id
+    if num_workers is not None:
+        location = _worker_uri(location)
+    vendor_worker_storage = table_id is not None
+    worker_options = (
+        dict(storage_options or {}) if table_id is not None else merged_options
     )
-    if resolve_from_namespace:
-        logger.info(
-            "Resolved dataset URI from namespace (table_id=%s): %s",
+
+    def open_driver_dataset(version: int | None = None) -> LanceDataset:
+        return _open_optimize_dataset(
+            location,
+            version,
+            merged_options,
+            namespace_impl,
+            namespace_properties,
             table_id,
-            uri,
+            managed_versioning,
         )
 
-    namespace_kwargs = get_namespace_kwargs(
-        namespace_impl, namespace_properties, table_id
-    )
-
-    dataset = LanceDataset(
-        uri,
-        storage_options=merged_storage_options,
-        **namespace_kwargs,
-    )
+    dataset = open_driver_dataset()
     logger.info(
         "Loaded dataset: uri=%s, version=%s",
-        uri,
+        dataset.uri,
         getattr(dataset, "version", "unknown"),
     )
 
-    if not hasattr(dataset, "optimize"):
-        raise RuntimeError(
-            "LanceDataset has no 'optimize' property. Please ensure "
-            "lance is installed with a version that provides DatasetOptimizer."
-        )
-    optimizer = dataset.optimize
-    if not hasattr(optimizer, "optimize_indices"):
-        raise RuntimeError(
-            "optimize_indices is not available on DatasetOptimizer. Please ensure "
-            "lance is installed with a version that provides optimize_indices."
-        )
-
-    call_kw: dict[str, Any] = {
-        "num_indices_to_merge": num_indices_to_merge,
+    options: dict[str, Any] = {
         "retrain": retrain,
+        "max_rows_per_task": max_rows_per_task,
+        "max_rows_per_segment": max_rows_per_segment,
+        "max_rows_to_consolidate": max_rows_to_consolidate,
         **kwargs,
     }
+    if (
+        max_rows_to_consolidate is None
+        or num_indices_to_merge is not _DEFAULT_MERGE_COUNT
+    ):
+        options["num_indices_to_merge"] = num_indices_to_merge
     if indices is not None:
-        call_kw["index_names"] = indices
+        options["index_names"] = indices
 
-    logger.info(
-        "Calling DatasetOptimizer.optimize_indices with: %s",
-        {k: v for k, v in call_kw.items() if k != "storage_options"},
+    if num_workers is None:
+        optimizer = getattr(dataset, "optimize", None)
+        if optimizer is None or not hasattr(optimizer, "optimize_indices"):
+            raise RuntimeError(
+                "LanceDataset does not expose optimize_indices or optimize"
+            )
+        optimizer.optimize_indices(**options)
+        return dataset
+
+    from lance.optimize import (
+        IndexSegmentResult,
+        OptimizeIndexMerge,
+        OptimizeIndexTask,
+        OptimizeIndices,
     )
-    optimizer.optimize_indices(**call_kw)
+
+    from .pool import get_or_create_pool
+
+    version = dataset.version
+    plan = OptimizeIndices.plan(dataset, options)
+    tasks, merges = plan.tasks, plan.merges
     logger.info(
-        "optimize_indices completed successfully for dataset uri=%s",
-        uri,
+        "Index optimization at version %d: %d build tasks, %d merge groups",
+        version,
+        len(tasks),
+        len(merges),
     )
+
+    def open_worker_dataset(version: int) -> LanceDataset:
+        vended_options = None
+        if vendor_worker_storage:
+            vended_options = _vendor_optimization_worker_storage_options(
+                namespace_impl,
+                namespace_properties,
+                table_id,
+            )
+        task_storage_options = _merge_optimization_worker_storage_options(
+            worker_options,
+            vended_options,
+        )
+        return _open_optimize_dataset(
+            location,
+            version,
+            task_storage_options,
+            namespace_impl,
+            namespace_properties,
+            table_id,
+            managed_versioning,
+        )
+
+    def build(task: OptimizeIndexTask) -> IndexSegmentResult | None:
+        _pin_lance_cpu_threads()
+        return task.execute(open_worker_dataset(version))
+
+    def merge(
+        operation: OptimizeIndexMerge, results: list[IndexSegmentResult | None]
+    ) -> IndexSegmentResult | None:
+        _pin_lance_cpu_threads()
+        return operation.execute(open_worker_dataset(version), results)
+
+    merged: list[IndexSegmentResult | None] = []
+    if tasks or merges:
+        with get_or_create_pool(
+            processes=min(num_workers, max(len(tasks), len(merges))),
+            ray_remote_args=ray_remote_args,
+        ) as pool:
+            by_group: dict[int, list[IndexSegmentResult | None]] = defaultdict(list)
+            for result in pool.map(build, tasks, chunksize=1):
+                if result is not None:
+                    by_group[result.group].append(result)
+            # A merge with no build results may still combine committed segments.
+            inputs = [(op, by_group[op.group]) for op in merges]
+            merged = pool.starmap(merge, inputs, chunksize=1)
+
+    OptimizeIndices.commit(dataset, merged, options)
     return dataset

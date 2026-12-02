@@ -149,15 +149,15 @@ def validate_uri_or_namespace(
     Raises:
         ValueError: If both uri and namespace params are provided, or neither.
     """
-    has_ns = has_namespace_params(namespace_impl, table_id)
+    has_namespace = has_namespace_params(namespace_impl, table_id)
 
-    if uri is not None and has_ns:
+    if uri is not None and has_namespace:
         raise ValueError(
             "Cannot provide both 'uri' and namespace parameters. "
             "Use either 'uri' OR ('namespace_impl' + 'table_id')."
         )
 
-    if uri is None and not has_ns:
+    if uri is None and not has_namespace:
         raise ValueError(
             "Must provide either 'uri' OR ('namespace_impl' + 'table_id')."
         )
@@ -235,25 +235,43 @@ def resolve_namespace_table(
         ValueError: If neither ``uri`` nor a resolvable namespace location is
             available.
     """
+    location, options, _ = resolve_namespace_table_for_open(
+        uri, storage_options, namespace_impl, namespace_properties, table_id
+    )
+    return location, options
+
+
+def resolve_namespace_table_for_open(
+    uri: Optional[str],
+    storage_options: Optional[dict[str, Any]],
+    namespace_impl: Optional[str],
+    namespace_properties: Optional[dict[str, str]],
+    table_id: Optional[list[str]],
+) -> tuple[str, dict[str, Any], bool]:
+    """Resolve the location, storage options and catalog-managed version flag together."""
     merged_storage_options = dict(storage_options or {})
 
     if uri is not None:
-        return uri, merged_storage_options
+        return uri, merged_storage_options, False
 
     if has_namespace_params(namespace_impl, table_id):
         namespace = get_or_create_namespace(namespace_impl, namespace_properties)
-        if namespace is not None:
-            from lance_namespace import DescribeTableRequest
+    else:
+        namespace = None
 
-            describe_response = namespace.describe_table(
-                DescribeTableRequest(id=table_id)
-            )
-            location = describe_response.location
-            if location is None:
-                raise ValueError("Namespace did not return a 'location' for the table")
-            if describe_response.storage_options:
-                merged_storage_options.update(describe_response.storage_options)
-            return location, merged_storage_options
+    if namespace is not None:
+        from lance_namespace import DescribeTableRequest
+
+        describe_response = namespace.describe_table(DescribeTableRequest(id=table_id))
+        location = describe_response.location
+        if location is None:
+            raise ValueError("Namespace did not return a 'location' for the table")
+        if describe_response.storage_options:
+            merged_storage_options.update(describe_response.storage_options)
+        managed_versioning = (
+            getattr(describe_response, "managed_versioning", None) is True
+        )
+        return location, merged_storage_options, managed_versioning
 
     raise ValueError("Must provide either 'uri' OR ('namespace_impl' + 'table_id').")
 
