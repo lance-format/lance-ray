@@ -1,5 +1,32 @@
 # Data Evolution
 
+## `delete`
+
+Use `lance_ray.delete` to apply a SQL predicate across the fragments of a
+Lance dataset. For example, a retention job can choose a cutoff before
+starting its workers.
+
+```python
+import lance_ray
+
+result = lance_ray.delete(
+    "events.lance",
+    predicate="event_time < TIMESTAMP '2025-01-01 00:00:00'",
+    num_workers=4,
+)
+print(result["num_deleted_rows"])
+```
+
+The driver and workers must have access to the same table. Local paths must
+be on a shared filesystem when the cluster spans multiple nodes.
+Each worker evaluates the predicate on the same dataset version. Use literals
+for time-dependent values so all workers evaluate the same condition. The
+driver publishes the deletion in one commit after all workers succeed. Rows
+appended after that snapshot survive. An overlapping write can cause the
+commit to fail. A successful call creates a version even when no rows match,
+as in PyLance. For a namespace table, supply `namespace_impl`,
+`namespace_properties` and `table_id` in place of the URI.
+
 ## `add_columns`
 
 ```python
