@@ -232,6 +232,7 @@ def _map_async_with_pool(
     error_prefix: str,
     max_task_retries: int = 0,
     fail_fast: bool = False,
+    on_result: Optional[Callable[[int, dict[str, Any]], None]] = None,
 ) -> list[dict[str, Any]]:
     """Run fragment batches on a pool of Ray actors, one batch per idle worker.
 
@@ -252,6 +253,9 @@ def _map_async_with_pool(
     the front of the queue, ahead of every batch that has not started; batches
     already running on other workers are not waited for. Use it when the
     results of the other batches are worthless once one fails.
+
+    If supplied, ``on_result(index, result)`` receives each acknowledged terminal
+    result once on the driver, including the batch that stops a fail-fast run.
 
     Workers are actors created with ``ray_remote_args`` (``num_cpus=0`` unless
     given, like Ray's Pool). A worker whose process dies is dropped from the
@@ -307,9 +311,8 @@ def _map_async_with_pool(
                 # (or, with max_restarts, restarted) by the start path above.
                 starting[worker.__ray_ready__.remote()] = worker
             results[index] = result
-            if result.get("status") == "success":
-                continue
-            if attempt < max_task_retries:
+            failed = result.get("status") != "success"
+            if failed and attempt < max_task_retries:
                 logger.warning(
                     "Batch %d failed (attempt %d of %d): %s; resubmitting",
                     index,
@@ -321,7 +324,10 @@ def _map_async_with_pool(
                     pending.appendleft((index, attempt + 1))
                 else:
                     pending.append((index, attempt + 1))
-            elif fail_fast:
+                continue
+            if on_result is not None:
+                on_result(index, result)
+            if failed and fail_fast:
                 raise RuntimeError(result.get("error"))
         return [results[i] for i in range(len(fragment_batches))]
     except Exception as exc:

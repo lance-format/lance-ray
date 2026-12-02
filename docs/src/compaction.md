@@ -33,9 +33,11 @@ Compact files in a single Lance table (dataset) using distributed Ray workers.
 - `namespace_impl`: Namespace implementation type (e.g., `"rest"`, `"dir"`)
 - `namespace_properties`: Properties for connecting to the namespace
 - `ray_remote_args`: Optional kwargs for the Ray workers (actors); `num_cpus` defaults to 0, as in Ray's `Pool`
-- `max_task_retries`: How many times a failed compaction task is resubmitted before the compaction fails (default: 0). A transient object-store error then costs one task rather than the whole run. A failed attempt, or a run stopped by a failure, may leave unreferenced data files behind
+- `max_task_retries`: How many times a failed compaction task is resubmitted before the compaction fails (default: 0).
 
 Tasks run on whichever worker is idle. If a task still fails after its retries, no further task is started, nothing is committed, and the `RuntimeError` reports that first failure only. This holds for the default `max_task_retries=0` too. `num_workers` must be positive.
+
+When a task failure stops the run before commit, the driver attempts to remove new primary-storage data files from fragment rewrites it has already received. Failed or interrupted workers can leave files behind, as can column repacks, Blob sidecars and writes to other storage bases. A final commit error can occur after files become visible, so this cleanup applies only to task execution failures.
 
 **Returns:** `CompactionMetrics` or `None` if no compaction tasks are needed.
 

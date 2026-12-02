@@ -12,6 +12,7 @@ import lance_ray as lr
 import pyarrow as pa
 import pytest
 import ray
+from lance.file import LanceFileSession
 from lance.lance import CompactionMetrics
 from lance.optimize import Compaction, CompactionOptions
 from lance_ray import compaction as compaction_mod
@@ -657,6 +658,92 @@ def _create_small_fragments(path: Path, count: int = 8) -> lance.LanceDataset:
 
 class TestCompactionTaskFailures:
     """Failed compaction tasks stop the run early or are retried."""
+
+    def test_late_failure_discards_acknowledged_rewrites(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "late-failure.lance"
+        rows = pa.table({"id": range(80)})
+        dataset = lance.write_dataset(rows, path, max_rows_per_file=10)
+        options = CompactionOptions(target_rows_per_fragment=20, num_threads=1)
+        plan = Compaction.plan(dataset, options)
+        assert plan.num_tasks() == 4
+        data_dir = path / "data"
+        other_writer = data_dir / "pending.lance"
+        other_writer.write_bytes(b"another writer")
+        original_files = set(data_dir.iterdir())
+        reclaimed = []
+        delete_file = LanceFileSession.delete_file
+
+        def record_delete(session: LanceFileSession, name: str) -> None:
+            assert (path / name).is_file()
+            reclaimed.append(name)
+            delete_file(session, name)
+
+        monkeypatch.setattr(LanceFileSession, "delete_file", record_delete)
+        source = data_dir / plan.tasks[-1].fragments[0].files[0].path
+        hidden = tmp_path / source.name
+        source.rename(hidden)
+        try:
+            with pytest.raises(RuntimeError, match="Compaction failed"):
+                lr.compact_files(str(path), num_workers=1, compaction_options=options)
+        finally:
+            hidden.rename(source)
+
+        reopened = lance.dataset(path)
+        assert reopened.version == dataset.version
+        assert reopened.to_table() == rows
+        assert len(set(reclaimed)) == 3
+        assert set(data_dir.iterdir()) == original_files
+        assert other_writer.read_bytes() == b"another writer"
+
+    def test_discard_keeps_original_and_alternate_base_files(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        dataset = MagicMock()
+        delete_file = dataset.new_file_session.return_value.delete_file
+        delete_file.side_effect = [OSError("busy"), None]
+        source = lance.fragment.DataFile("input.lance", [0])
+        external = lance.fragment.DataFile("external.lance", [1], base_id=0)
+        rewrite = MagicMock(
+            new_fragments=[
+                MagicMock(
+                    files=[
+                        source,
+                        external,
+                        lance.fragment.DataFile("fresh-a.lance", [0]),
+                        lance.fragment.DataFile("fresh-b.lance", [1]),
+                    ]
+                )
+            ],
+        )
+        completed = [{"result": rewrite, "fragments": [MagicMock(files=[source])]}]
+        compaction_mod._discard_uncommitted_rewrites(dataset, completed)
+        assert {call.args[0] for call in delete_file.call_args_list} == {
+            "data/fresh-a.lance",
+            "data/fresh-b.lance",
+        }
+        assert "Could not discard 1 uncommitted compaction files" in caplog.text
+
+    def test_lost_commit_acknowledgement_keeps_published_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "published.lance"
+        rows = pa.table({"id": range(20)})
+        dataset = lance.write_dataset(rows, path, max_rows_per_file=5)
+        commit = Compaction.commit
+
+        def lose_reply(*args: Any) -> None:
+            commit(*args)
+            raise OSError("commit acknowledgement lost")
+
+        monkeypatch.setattr(Compaction, "commit", lose_reply)
+        with pytest.raises(OSError, match="acknowledgement lost"):
+            lr.compact_files(str(path), num_workers=1)
+        reopened = lance.dataset(path)
+        assert reopened.version > dataset.version
+        assert len(reopened.get_fragments()) == 1
+        assert reopened.to_table() == rows
 
     @pytest.mark.parametrize("retries", [0, 2])
     def test_failed_task_stops_the_run(self, temp_dir: str, retries: int) -> None:

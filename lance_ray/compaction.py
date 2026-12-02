@@ -82,6 +82,41 @@ def _validate_num_workers(num_workers: int) -> None:
         raise ValueError(f"num_workers must be positive, got {num_workers}")
 
 
+def _discard_uncommitted_rewrites(
+    dataset: lance.LanceDataset, completed: list[dict[str, Any]]
+) -> None:
+    """Discard fresh primary-store data files before any commit attempt."""
+    try:
+        paths = {
+            file.path
+            for task in completed
+            for fragment in task["result"].new_fragments
+            for file in fragment.files
+            if file.base_id is None
+        }
+        paths.difference_update(
+            file.path
+            for task in completed
+            for fragment in task["fragments"]
+            for file in fragment.files
+            if file.base_id is None
+        )
+        if not paths:
+            return
+        session = dataset.new_file_session()
+    except Exception:
+        logger.warning("Could not prepare to discard uncommitted compaction files")
+        return
+    failed = 0
+    for path in paths:
+        try:
+            session.delete_file(f"data/{path}")
+        except Exception:
+            failed += 1
+    if failed:
+        logger.warning("Could not discard %d uncommitted compaction files", failed)
+
+
 def _validate_max_task_retries(max_task_retries: int) -> None:
     if max_task_retries < 0:
         raise ValueError(
@@ -183,15 +218,26 @@ def compact_files(
         namespace_properties=namespace_properties,
         table_id=table_id,
     )
-    results = _map_async_with_pool(
-        create_fragment_handler=lambda: task_handler,
-        fragment_batches=compaction_plan.tasks,
-        num_workers=num_workers,
-        ray_remote_args=ray_remote_args,
-        error_prefix="Compaction failed",
-        max_task_retries=max_task_retries,
-        fail_fast=True,
-    )
+    completed: list[dict[str, Any]] = []
+
+    def remember_success(_index: int, result: dict[str, Any]) -> None:
+        if result["status"] == "success":
+            completed.append(result)
+
+    try:
+        results = _map_async_with_pool(
+            create_fragment_handler=lambda: task_handler,
+            fragment_batches=compaction_plan.tasks,
+            num_workers=num_workers,
+            ray_remote_args=ray_remote_args,
+            error_prefix="Compaction failed",
+            max_task_retries=max_task_retries,
+            fail_fast=True,
+            on_result=remember_success,
+        )
+    except Exception:
+        _discard_uncommitted_rewrites(dataset, completed)
+        raise
 
     # Step 3: Collect the RewriteResult objects
     rewrites = [r["result"] for r in results]

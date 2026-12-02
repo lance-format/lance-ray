@@ -278,6 +278,7 @@ def test_map_async_with_pool_fails_when_every_worker_died() -> None:
 def test_map_async_with_pool_fail_fast_stops_dispatching(tmp_path: Path) -> None:
     """The first batch to fail for good stops the run before later batches start."""
     marker_dir = str(tmp_path)
+    reported: list[tuple[int, str]] = []
 
     def handler(fragment_ids: list[int]) -> dict[str, Any]:
         attempt_marker(marker_dir, fragment_ids)
@@ -292,11 +293,13 @@ def test_map_async_with_pool_fail_fast_stops_dispatching(tmp_path: Path) -> None
             error_prefix="failed",
             max_task_retries=1,
             fail_fast=True,
+            on_result=lambda index, result: reported.append((index, result["status"])),
         )
 
     # Batch 0 and its retry ran; batches 1 and 2 never started.
     attempts = sorted(name.split(".")[0] for name in os.listdir(marker_dir))
     assert attempts == ["0", "0"]
+    assert reported == [(0, "error")]
 
 
 def test_map_async_with_pool_fail_fast_keeps_a_batch_that_recovers(
@@ -304,6 +307,7 @@ def test_map_async_with_pool_fail_fast_keeps_a_batch_that_recovers(
 ) -> None:
     """A batch that succeeds on its retry does not stop the run."""
     marker_dir = str(tmp_path)
+    reported: list[tuple[int, str]] = []
 
     def handler(fragment_ids: list[int]) -> dict[str, Any]:
         if attempt_marker(marker_dir, fragment_ids) == 1:
@@ -318,9 +322,11 @@ def test_map_async_with_pool_fail_fast_keeps_a_batch_that_recovers(
         error_prefix="failed",
         max_task_retries=1,
         fail_fast=True,
+        on_result=lambda index, result: reported.append((index, result["status"])),
     )
 
     assert results == [{"status": "success"}, {"status": "success"}]
+    assert reported == [(0, "success"), (1, "success")]
 
 
 def test_map_async_with_pool_fail_fast_reports_a_lost_worker(tmp_path: Path) -> None:
