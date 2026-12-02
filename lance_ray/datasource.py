@@ -373,9 +373,23 @@ def _read_fragments(
             # If columns are SQL expressions, only reconstruct if explicitly requested
             blob_columns[name] = kind
 
-    # If blob columns are present, ensure row IDs are included for reconstruction
+    row_id_column = "_rowid"
+    drop_row_id = False
     if blob_columns:
-        scan_opts["with_row_id"] = True
+        if isinstance(requested_columns, dict) and "_rowid" in requested_columns:
+            # A SQL projection can name any expression "_rowid". Fetch blobs
+            # with the actual row ID and keep the caller's expression intact.
+            while (
+                row_id_column in requested_columns or row_id_column in ds_schema.names
+            ):
+                row_id_column = "_" + row_id_column
+            scan_opts["columns"] = {**requested_columns, row_id_column: "_rowid"}
+            drop_row_id = True
+        elif not scan_opts.get("with_row_id") and (
+            requested_columns is None or "_rowid" not in requested_columns
+        ):
+            scan_opts["with_row_id"] = True
+            drop_row_id = True
 
     if with_metadata:
         scan_opts["with_row_address"] = True
@@ -409,12 +423,12 @@ def _read_fragments(
         table = pa.Table.from_batches([batch])
 
         # Extract row IDs used to reconstruct bytes in the same order
-        if "_rowid" not in table.column_names:
+        if row_id_column not in table.column_names:
             # Safety: if row ids are missing for any reason, fall back to original
             yield table
             continue
         # ``_rowid`` is a non-nullable uint64 column, so every value is an int.
-        row_ids = cast("list[int]", table.column("_rowid").to_pylist())
+        row_ids = cast("list[int]", table.column(row_id_column).to_pylist())
 
         # For each blob column, reconstruct a LargeBinary array
         for col, kind in blob_columns.items():
@@ -558,9 +572,8 @@ def _read_fragments(
             )
             table = table.append_column("_fragid", fragid_values)
 
-        for col in ("_rowid",):
-            if col in table.column_names:
-                table = table.drop_columns([col])
+        if drop_row_id:
+            table = table.drop_columns([row_id_column])
 
         if not with_metadata:
             for col in ("_rowaddr", "_fragid"):
