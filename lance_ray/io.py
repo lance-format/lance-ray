@@ -18,6 +18,7 @@ from .datasink import LanceDatasink
 from .datasource import LanceDatasource
 from .fragment import prepare_fragment_write_options
 from .utils import (
+    APPEND_URI_NAMESPACE_CONFLICT,
     get_namespace_kwargs,
     has_namespace_params,
     materialize_initial_bases,
@@ -212,7 +213,9 @@ def write_lance(
     Args:
         ds: The Ray dataset to write.
         uri: The path to the destination Lance dataset. Can only be provided together
-            with namespace parameters when creating a new dataset (mode='create' or 'overwrite').
+            with namespace parameters when creating a new dataset (mode='create' or
+            'overwrite'), where it is used as the requested table location and must
+            match the location the namespace reports.
         table_id: The table identifier as a list of strings. Must be provided together
             with namespace_impl and namespace_properties.
         schema: The schema of the dataset. If not provided, it is inferred from the data.
@@ -1219,10 +1222,7 @@ def _validate_write_args(
 
     # For append mode, use the same validation as read operations
     if mode == "append" and uri is not None and has_ns:
-        raise ValueError(
-            "For append mode, cannot provide both 'uri' and namespace parameters. "
-            "Use either 'uri' OR ('namespace_impl' + 'table_id')."
-        )
+        raise ValueError(APPEND_URI_NAMESPACE_CONFLICT)
 
     # Must provide at least one way to identify the dataset
     if uri is None and not has_ns:

@@ -1,3 +1,4 @@
+import os
 import pickle
 from collections.abc import Iterable, Iterator
 from typing import (
@@ -7,9 +8,14 @@ from typing import (
     Optional,
     Union,
 )
+from urllib.parse import unquote, urlparse
 
 import pyarrow as pa
-from lance_namespace import DescribeTableRequest
+from lance_namespace import (
+    DescribeTableRequest,
+    TableAlreadyExistsError,
+    TableNotFoundError,
+)
 from ray.data import DataContext
 from ray.data._internal.util import _check_import
 from ray.data.datasource.datasink import Datasink, WriteResult
@@ -21,6 +27,7 @@ from .fragment import (
     write_fragment,
 )
 from .utils import (
+    APPEND_URI_NAMESPACE_CONFLICT,
     get_namespace_kwargs,
     get_or_create_namespace,
     materialize_initial_bases,
@@ -39,9 +46,16 @@ WriteReturn = list[tuple[bytes, bytes]]
 
 
 def _declare_table_with_fallback(
-    namespace: "LanceNamespace", table_id: list[str]
+    namespace: "LanceNamespace",
+    table_id: list[str],
+    location: Optional[str] = None,
 ) -> tuple[Optional[str], Optional[dict[str, str]]]:
     """Declare a table using declare_table, falling back to create_empty_table.
+
+    ``location`` is the caller-requested table location. The namespace spec
+    treats it as optional, so implementations that manage their own layout may
+    reject or ignore it; ``create_empty_table`` has no location field at all,
+    which is why the fallback can only report the location it chose.
 
     Returns:
         Tuple of (uri, storage_options). The namespace protocol marks the
@@ -51,16 +65,140 @@ def _declare_table_with_fallback(
     try:
         from lance_namespace import DeclareTableRequest
 
-        declare_request = DeclareTableRequest(id=table_id, location=None)
+        declare_request = DeclareTableRequest(id=table_id, location=location)
         declare_response = namespace.declare_table(declare_request)
         return declare_response.location, declare_response.storage_options
     except (AttributeError, NotImplementedError):
         # Fallback for older namespace implementations without declare_table
+        if location is not None:
+            raise ValueError(
+                "This namespace implementation does not support declaring a "
+                "table at a requested location, so 'uri' cannot be validated "
+                "before registration. Omit 'uri' to let the namespace choose "
+                "the location, or use a namespace implementation that supports "
+                "'declare_table'."
+            ) from None
         from lance_namespace import CreateEmptyTableRequest
 
         create_request = CreateEmptyTableRequest(id=table_id)
         create_response = namespace.create_empty_table(create_request)
         return create_response.location, create_response.storage_options
+
+
+def _describe_table(
+    namespace: "LanceNamespace", table_id: list[str]
+) -> tuple[Optional[str], Optional[dict[str, str]]]:
+    """Return the location and storage options of an already registered table."""
+    describe_response = namespace.describe_table(
+        DescribeTableRequest(id=table_id, check_declared=True)
+    )
+    return describe_response.location, describe_response.storage_options
+
+
+def _describe_table_if_present(
+    namespace: "LanceNamespace", table_id: list[str]
+) -> Optional[tuple[Optional[str], Optional[dict[str, str]]]]:
+    """Return an existing table's metadata without mutating the namespace."""
+    try:
+        return _describe_table(namespace, table_id)
+    except TableNotFoundError:
+        return None
+
+
+def _normalize_location(location: str) -> str:
+    """Normalize a location so equivalent spellings compare equal.
+
+    Local paths and ``file://`` URIs are compared in normalized filesystem
+    form, so ``/tmp/t.lance``, ``file:///tmp/t.lance`` and ``/tmp/./t.lance``
+    all denote the same dataset. Every other scheme only loses a trailing
+    slash: object-store keys are literal, so a ``.`` segment is key data
+    rather than navigation and must not be collapsed.
+    """
+    parsed = urlparse(location)
+    if parsed.scheme and parsed.scheme.lower() != "file":
+        return location.rstrip("/")
+    path = unquote(parsed.path) if parsed.scheme else location
+    return os.path.normpath(path)
+
+
+def _locations_conflict(uri: Optional[str], namespace_location: Optional[str]) -> bool:
+    """Whether a caller uri and a namespace location denote different places."""
+    if uri is None or namespace_location is None:
+        return False
+    return _normalize_location(uri) != _normalize_location(namespace_location)
+
+
+def _location_conflict_error(
+    uri: Optional[str],
+    namespace_location: Optional[str],
+    table_id: list[str],
+    note: str = "",
+) -> ValueError:
+    return ValueError(
+        f"The namespace resolved table {table_id} to location "
+        f"{namespace_location!r}, which conflicts with the provided uri "
+        f"{uri!r}. Drop 'uri' to write to the namespace location, or pass a "
+        f"uri that matches it.{note}"
+    )
+
+
+def _deregister_declared_table(
+    namespace: "LanceNamespace",
+    table_id: list[str],
+    namespace_location: Optional[str],
+) -> str:
+    """Remove a registration without deleting its data; return a failure note."""
+    try:
+        from lance_namespace import DeregisterTableRequest
+
+        namespace.deregister_table(DeregisterTableRequest(id=table_id))
+    except Exception as exc:
+        return (
+            f" The table was left registered at {namespace_location!r} because"
+            f" deregistering it failed ({exc}); inspect or remove the"
+            " registration before retrying."
+        )
+    return ""
+
+
+def _declare_table_at_location(
+    namespace: "LanceNamespace",
+    table_id: list[str],
+    uri: Optional[str],
+) -> tuple[Optional[str], Optional[dict[str, str]]]:
+    """Declare a table, undoing the registration when the location conflicts.
+
+    A successful declare call created the registration, so a namespace that
+    ignores the requested location leaves a catalog entry behind. The namespace
+    API has no dry-run that resolves a new table's location before registration;
+    use deregistration, never drop_table, because the latter also deletes data.
+    """
+    ns_location, ns_storage_options = _declare_table_with_fallback(
+        namespace, table_id, uri
+    )
+    if _locations_conflict(uri, ns_location):
+        note = _deregister_declared_table(namespace, table_id, ns_location)
+        raise _location_conflict_error(uri, ns_location, table_id, note)
+    return ns_location, ns_storage_options
+
+
+def _resolve_table_location(
+    uri: Optional[str],
+    namespace_location: Optional[str],
+    table_id: list[str],
+) -> Optional[str]:
+    """Pick the write location from the caller uri and the namespace location.
+
+    Data must land where the catalog points, so a caller uri that disagrees with
+    the namespace location is an error instead of a value to drop: writing to
+    the uri would leave the catalog resolving to a table without data, and
+    writing to the namespace location would silently ignore the caller.
+    """
+    if _locations_conflict(uri, namespace_location):
+        raise _location_conflict_error(uri, namespace_location, table_id)
+    if uri is not None and namespace_location is None:
+        return uri
+    return namespace_location
 
 
 class _BaseLanceDatasink(Datasink[WriteReturn]):
@@ -103,36 +241,31 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
         if namespace is not None and table_id is not None:
             self.table_id = table_id
 
+            ns_location: Optional[str]
+            ns_storage_options: Optional[dict[str, str]]
             if mode == "append":
-                # For append mode, we need to get existing table URI
-                describe_request = DescribeTableRequest(id=table_id)
-                describe_response = namespace.describe_table(describe_request)
-                self.uri = describe_response.location
-                if describe_response.storage_options:
-                    merged_storage_options.update(describe_response.storage_options)
+                if uri is not None:
+                    raise ValueError(APPEND_URI_NAMESPACE_CONFLICT)
+                ns_location, ns_storage_options = _describe_table(namespace, table_id)
             elif mode == "overwrite":
-                # For overwrite mode, try to get existing table, fallback to declare
-                try:
-                    describe_request = DescribeTableRequest(id=table_id)
-                    describe_response = namespace.describe_table(describe_request)
-                    self.uri = describe_response.location
-                    if describe_response.storage_options:
-                        merged_storage_options.update(describe_response.storage_options)
-                except Exception:
-                    uri, ns_storage_options = _declare_table_with_fallback(
-                        namespace, table_id
+                # Validate an existing registration before creating metadata.
+                existing = _describe_table_if_present(namespace, table_id)
+                if existing is None:
+                    ns_location, ns_storage_options = _declare_table_at_location(
+                        namespace, table_id, uri
                     )
-                    self.uri = uri
-                    if ns_storage_options:
-                        merged_storage_options.update(ns_storage_options)
+                else:
+                    ns_location, ns_storage_options = existing
             else:
-                # create mode, declare a new table
-                uri, ns_storage_options = _declare_table_with_fallback(
-                    namespace, table_id
+                if _describe_table_if_present(namespace, table_id) is not None:
+                    raise TableAlreadyExistsError(f"Table {table_id!r} already exists.")
+                ns_location, ns_storage_options = _declare_table_at_location(
+                    namespace, table_id, uri
                 )
-                self.uri = uri
-                if ns_storage_options:
-                    merged_storage_options.update(ns_storage_options)
+
+            if ns_storage_options:
+                merged_storage_options.update(ns_storage_options)
+            self.uri = _resolve_table_location(uri, ns_location, table_id)
         else:
             self.table_id = None
             self.uri = uri
@@ -268,6 +401,12 @@ class LanceDatasink(_BaseLanceDatasink):
 
     Args:
         uri : the base URI of the dataset.
+            Together with ``namespace_impl`` + ``table_id`` in ``create`` or
+            ``overwrite`` mode, this is the requested table location: it is
+            forwarded to the namespace when the table is declared and must match
+            the location the namespace reports for an existing table.
+            ``append`` mode rejects the combination, since the registered table
+            already owns its location.
         table_id : List[str], optional
             The table identifier as a list of strings.
             Used together with namespace_impl and namespace_properties.

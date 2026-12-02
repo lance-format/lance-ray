@@ -431,6 +431,88 @@ class TestNamespaceReadWrite:
 
         pd.testing.assert_frame_equal(original_sorted, read_sorted)
 
+    def test_overwrite_with_namespace_and_matching_uri(
+        self, sample_data: pd.DataFrame, temp_dir: str
+    ) -> None:
+        """An explicit URI the namespace agrees with is the write target."""
+        import lance_namespace as ln
+        from lance_namespace import DescribeTableRequest
+
+        table_id = ["ns_matching_uri"]
+        namespace_properties = {"root": temp_dir}
+        lr.write_lance(
+            ray.data.from_pandas(sample_data),
+            namespace_impl="dir",
+            namespace_properties=namespace_properties,
+            table_id=table_id,
+        )
+
+        # Ask the namespace where it registered the table rather than assuming
+        # the directory layout.
+        namespace = ln.connect("dir", namespace_properties)
+        location = namespace.describe_table(DescribeTableRequest(id=table_id)).location
+        assert location is not None
+
+        updated = sample_data.assign(score=sample_data["score"] + 1)
+        lr.write_lance(
+            ray.data.from_pandas(updated),
+            location,
+            mode="overwrite",
+            namespace_impl="dir",
+            namespace_properties=namespace_properties,
+            table_id=table_id,
+        )
+
+        read_df = (
+            lr.read_lance(
+                namespace_impl="dir",
+                namespace_properties=namespace_properties,
+                table_id=table_id,
+            )
+            .to_pandas()
+            .pipe(to_numpy_backed)
+        )
+
+        expected = updated.sort_values("id").reset_index(drop=True)
+        actual = read_df.sort_values("id").reset_index(drop=True)
+        pd.testing.assert_frame_equal(expected, actual)
+
+    def test_write_with_namespace_rejects_conflicting_uri(
+        self, sample_data: pd.DataFrame, temp_dir: str
+    ) -> None:
+        """A URI the namespace does not own fails instead of being dropped."""
+        import lance_namespace as ln
+        from lance_namespace import DescribeTableRequest
+
+        table_id = ["ns_conflicting_uri"]
+        namespace_properties = {"root": temp_dir}
+        lr.write_lance(
+            ray.data.from_pandas(sample_data),
+            namespace_impl="dir",
+            namespace_properties=namespace_properties,
+            table_id=table_id,
+        )
+        location = (
+            ln.connect("dir", namespace_properties)
+            .describe_table(DescribeTableRequest(id=table_id))
+            .location
+        )
+        assert location is not None
+
+        elsewhere = str(Path(temp_dir) / "elsewhere.lance")
+        with pytest.raises(ValueError, match="conflicts with the provided uri"):
+            lr.write_lance(
+                ray.data.from_pandas(sample_data),
+                elsewhere,
+                mode="overwrite",
+                namespace_impl="dir",
+                namespace_properties=namespace_properties,
+                table_id=table_id,
+            )
+
+        assert not Path(elsewhere).exists()
+        assert lance.dataset(location).count_rows() == len(sample_data)
+
 
 class TestDatasetOptions:
     """Test cases for dataset options in LanceDataset."""
