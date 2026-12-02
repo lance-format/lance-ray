@@ -37,7 +37,9 @@ Compact files in a single Lance table (dataset) using distributed Ray workers.
 
 Tasks run on whichever worker is idle. If a task still fails after its retries, no further task is started, nothing is committed, and the `RuntimeError` reports that first failure only. This holds for the default `max_task_retries=0` too. `num_workers` must be positive.
 
-When a task failure stops the run before commit, the driver attempts to remove new primary-storage data files from fragment rewrites it has already received. Failed or interrupted workers can leave files behind, as can column repacks, Blob sidecars and writes to other storage bases. A final commit error can occur after files become visible, so this cleanup applies only to task execution failures.
+When a task failure stops the run before commit, the driver attempts to remove new primary-storage data files from fragment rewrites it has already received. Failed or interrupted workers can leave files behind, as can column repacks, Blob sidecars and writes to other storage bases.
+
+If a concurrent delete preempts a fragment rewrite at commit, let the writer finish and call `compact_files` again on the same table. The new call plans from the current version. If the commit outcome is unclear, keep the data files and inspect the table's current fragments and schema before scheduling more work. A rewrite can already be visible when a later column repack fails. Any metrics returned by a subsequent call describe only that call.
 
 **Returns:** `CompactionMetrics` or `None` if no compaction tasks are needed.
 
