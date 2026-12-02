@@ -3,13 +3,16 @@ I/O operations for Lance-Ray integration.
 """
 
 import pickle
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import ray
+from lance.blob import BlobType
 from lance.dataset import LanceDataset, LanceOperation
+from lance.fragment import LanceFragment
 from lance.udf import BatchUDF
 from ray.data import Dataset, read_datasource
 from ray.util.multiprocessing import Pool
@@ -512,6 +515,80 @@ def write_lance(
         rows_seen += tbl.num_rows
 
 
+def _projects_blob_v2(dataset: LanceDataset, columns: Optional[list[str]]) -> bool:
+    def contains_blob(field: "pa.Field[Any]") -> bool:
+        dtype = field.type
+        if isinstance(dtype, BlobType):
+            return True
+        # Lance projects a V2 Blob as a packed descriptor struct.
+        metadata = field.metadata or {}
+        if metadata.get(b"lance-encoding:blob") == b"true":
+            return (
+                pa.types.is_struct(dtype)
+                and metadata.get(b"lance-encoding:packed") == b"true"
+            )
+        return any(contains_blob(dtype.field(i)) for i in range(dtype.num_fields))
+
+    if not any(contains_blob(field) for field in dataset.schema):
+        return False
+    if columns is None:
+        return True
+    return any(
+        contains_blob(field)
+        for field in dataset.scanner(columns=columns).projected_schema
+    )
+
+
+def _blob_transform_reader(
+    fragment: LanceFragment,
+    transform: Callable[[pa.RecordBatch], Any],
+    columns: Optional[list[str]],
+    batch_size: Optional[int],
+) -> pa.RecordBatchReader:
+    output_schema = transform.output_schema if isinstance(transform, BatchUDF) else None
+    if isinstance(transform, BatchUDF) and transform.cache is not None:
+        raise ValueError("A checkpoint file cannot be used with fragment-level UDFs")
+    # Open the scanner before merge_columns borrows the native fragment.
+    batches = fragment.to_batches(
+        columns=columns,
+        batch_size=batch_size,
+        blob_handling="all_binary",
+        batch_readahead=1,
+    )
+
+    def transformed_batches() -> Iterator[pa.RecordBatch]:
+        nonlocal output_schema
+        for batch in batches:
+            if not batch.num_rows:
+                continue
+            output = transform(batch)
+            if not isinstance(output, pa.RecordBatch):
+                import pandas as pd
+
+                if not isinstance(output, pd.DataFrame):
+                    raise TypeError(
+                        "A column transform must return a RecordBatch or DataFrame"
+                    )
+                output = pa.RecordBatch.from_pandas(output)
+            if output.num_rows != batch.num_rows:
+                raise ValueError("A column transform must return one row per input row")
+            if output_schema is None:
+                output_schema = output.schema
+            elif output.schema != output_schema:
+                raise ValueError(
+                    f"Expected transform schema {output_schema}, got {output.schema}"
+                )
+            yield output
+
+    outputs = transformed_batches()
+    first = next(outputs, None)
+    if output_schema is None:
+        raise ValueError("Cannot infer the transform schema from an empty fragment")
+    return pa.RecordBatchReader.from_batches(
+        output_schema, chain((first,), outputs) if first is not None else ()
+    )
+
+
 def _handle_fragment(
     uri: str,
     transform: "TransformType",
@@ -523,6 +600,7 @@ def _handle_fragment(
     namespace_impl: Optional[str] = None,
     namespace_properties: Optional[dict[str, str]] = None,
     table_id: Optional[list[str]] = None,
+    read_blob_payloads: bool = False,
 ) -> Callable[[int], tuple[bytes, bytes]]:
     """
     Handle a fragment of a Lance dataset.
@@ -542,9 +620,14 @@ def _handle_fragment(
         fragment = lance_ds.get_fragment(fragment_id)
         if fragment is None:
             raise ValueError(f"Fragment {fragment_id} does not exist in {uri}")
+        values = transform
+        if read_blob_payloads and callable(transform):
+            values = _blob_transform_reader(
+                fragment, transform, read_columns, batch_size
+            )
         fragment_meta, schema = cast(
             "tuple[Any, Any]",
-            fragment.merge_columns(transform, read_columns, batch_size, reader_schema),
+            fragment.merge_columns(values, read_columns, batch_size, reader_schema),
         )
         return pickle.dumps(fragment_meta), pickle.dumps(schema)
 
@@ -591,6 +674,8 @@ def add_columns(
             the namespace.
         transform: The transform to apply to the dataset. It support a lot of types,
             see `LanceDB API doc https://lancedb.github.io/lance-python-doc/data-evolution.html ` for more details.
+            When a callable reads Blob v2 columns, its input batches contain
+            binary payloads. It must return one output row per input row.
         filter: The filter to apply to the dataset. It is not supported yet, will be
             supported when `get_fragments` support filter see
             `LanceDB API doc <https://lancedb.github.io/lance-python-doc/all-modules.html#lance.LanceDataset.get_fragments>`_.
@@ -631,6 +716,9 @@ def add_columns(
         **namespace_kwargs,
     )
     fragment_ids = [f.metadata.id for f in lance_ds.get_fragments()]
+    read_blob_payloads = callable(transform) and _projects_blob_v2(
+        lance_ds, read_columns
+    )
     pool = Pool(processes=concurrency, ray_remote_args=ray_remote_args)
     rst_futures = pool.map_async(
         _handle_fragment(
@@ -639,11 +727,12 @@ def add_columns(
             read_columns,
             batch_size,
             reader_schema,
-            read_version,
+            read_version if read_version is not None else lance_ds.version,
             storage_options,
             namespace_impl,
             namespace_properties,
             table_id,
+            read_blob_payloads=read_blob_payloads,
         ),
         fragment_ids,
         chunksize=1,

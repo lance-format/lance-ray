@@ -14,6 +14,11 @@ add_columns(
 
 Add columns to an existing Lance dataset using Ray's distributed processing.
 
+When a callable reads a Blob v2 field, it receives the payload bytes in each
+Arrow batch. Nulls stay null and empty payloads are empty bytes. Return one
+output row per input row, in the same order. Use `read_columns` to limit the
+fields read and `batch_size` to limit the number of rows per batch.
+
 **Parameters:**
 
 - `uri`: Path to the Lance dataset (either uri OR namespace+table_id required)

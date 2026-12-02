@@ -50,6 +50,136 @@ from lance_ray.datasink import LanceFragmentCommitter  # noqa: E402
 from lance_ray.fragment import LanceFragmentWriter  # noqa: E402
 
 
+@pytest.mark.parametrize("declared_schema", [False, True])
+def test_add_columns_blob_payloads(tmp_path: Path, declared_schema: bool) -> None:
+    table, inline, external, external_base, external_path = _build_blob_v2_table(
+        tmp_path
+    )
+    empty = pa.table({"id": [4], "blob": blob_array([b""])}, schema=table.schema)
+    rows = pa.concat_tables([table, empty, table, empty])
+    path = tmp_path / "enrichment.lance"
+    source = lance.write_dataset(
+        rows,
+        path,
+        data_storage_version="2.2",
+        enable_stable_row_ids=True,
+        initial_bases=_initial_bases(external_base),
+        max_rows_per_file=4,
+    )
+    source.delete("id = 1 AND _rowaddr < 4")
+    before = source.to_table(
+        columns=["id", "blob"], with_row_id=True, with_row_address=True
+    )
+    fields: list[pa.Field[Any]] = [
+        pa.field("observed", pa.large_binary()),
+        pa.field("seen_id", pa.uint64()),
+    ]
+    schema = pa.schema(fields)
+
+    def enrich(batch: pa.RecordBatch) -> pa.RecordBatch:
+        if not 0 < batch.num_rows <= 2:
+            raise ValueError("Expected one or two rows per transform batch")
+        if not pa.types.is_large_binary(batch.column("blob").type):
+            raise TypeError("Expected large_binary Blob payloads")
+        return pa.RecordBatch.from_arrays(
+            [batch.column("blob"), batch.column("_rowid")], schema=schema
+        )
+
+    transform = (
+        lance.batch_udf(output_schema=schema)(enrich) if declared_schema else enrich
+    )
+    lr.add_columns(
+        str(path),
+        transform=transform,
+        read_columns=["blob", "_rowid", "_rowaddr"],
+        concurrency=2,
+        batch_size=2,
+    )
+    updated = lance.dataset(path)
+    assert updated.version == source.version + 1
+    assert updated.to_table(
+        columns=["id", "blob"], with_row_id=True, with_row_address=True
+    ).equals(before)
+    data = updated.to_table(columns=["observed", "seen_id"])
+    assert data["observed"].to_pylist() == [
+        external,
+        None,
+        b"",
+        inline,
+        external,
+        None,
+        b"",
+    ]
+    assert data["seen_id"].to_pylist() == before["_rowid"].to_pylist()
+    assert external_path.read_bytes() == external
+
+
+@pytest.mark.parametrize(
+    "columns", [None, ["*"], ["info.blob"], ["info.label"], ["_rowoffset", "info.blob"]]
+)
+def test_add_columns_nested_blob_projection(
+    tmp_path: Path, columns: list[str] | None
+) -> None:
+    import pandas as pd
+
+    info = pa.StructArray.from_arrays(
+        [blob_array([b"ab", b"", None]), pa.array(["abc", "", "abcde"])],
+        names=["blob", "label"],
+    )
+    path = str(tmp_path / "nested.lance")
+    lance.write_dataset(pa.table({"info": info}), path, data_storage_version="2.2")
+    scalar_only = columns == ["info.label"]
+
+    def lengths(batch: pa.RecordBatch) -> pd.DataFrame:
+        values = batch.column(batch.num_columns - 1)
+        if isinstance(values, pa.StructArray):
+            values = values.field("label" if scalar_only else "blob")
+        return pd.DataFrame(
+            {
+                "length": pd.array(
+                    [len(x) if x is not None else None for x in values.to_pylist()],
+                    dtype="Int64",
+                )
+            }
+        )
+
+    udf = lance.batch_udf(output_schema=pa.schema([("length", pa.int64())]))(lengths)
+    lr.add_columns(
+        path, transform=udf, read_columns=columns, concurrency=1, batch_size=2
+    )
+    assert lance.dataset(path).to_table(columns=["length"])["length"].to_pylist() == (
+        [3, 0, 5] if scalar_only else [2, 0, None]
+    )
+
+
+@pytest.mark.parametrize("invalid", ["row_count", "schema"])
+def test_add_columns_blob_invalid_output_preserves_snapshot(
+    tmp_path: Path, invalid: str
+) -> None:
+    path = str(tmp_path / "invalid.lance")
+    source = lance.write_dataset(
+        pa.table({"blob": blob_array([b"a", b"b", b"c"])}),
+        path,
+        data_storage_version="2.2",
+    )
+    schema = pa.schema([("total", pa.int64())])
+
+    def invalid_output(batch: pa.RecordBatch) -> pa.RecordBatch:
+        if batch.num_rows == 2:
+            return pa.record_batch({"total": [1, 2]})
+        if invalid == "row_count":
+            return pa.record_batch({"total": pa.array([], type=pa.int64())})
+        return pa.record_batch({"total": ["bad"] * batch.num_rows})
+
+    udf = lance.batch_udf(output_schema=schema)(invalid_output)
+    with pytest.raises(
+        RuntimeError, match="one row" if invalid == "row_count" else "schema"
+    ):
+        lr.add_columns(path, transform=udf, concurrency=1, batch_size=2)
+    assert lance.dataset(path).version == source.version
+    assert lance.dataset(path).schema == source.schema
+
+
 def _build_blob_v2_table(
     tmp_path: Path,
 ) -> tuple[pa.Table, bytes, bytes, Path, Path]:
