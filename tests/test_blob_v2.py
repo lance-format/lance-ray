@@ -191,6 +191,46 @@ def test_blob_v2_roundtrip_with_projection_and_filter(tmp_path: Path) -> None:
     assert df_proj["blob"].tolist() == [external_payload, None]
 
 
+@pytest.mark.parametrize("with_metadata", [False, True])
+@pytest.mark.parametrize(
+    "scanner_options",
+    [
+        {"with_row_id": True},
+        {"columns": ["_rowid", "blob", "id"]},
+        {"columns": {"_rowid": "0", "blob": "blob", "id": "id", "__rowid": "id"}},
+        {"columns": {"rid": "_rowid", "blob": "blob", "id": "id"}},
+    ],
+)
+def test_blob_v2_read_row_ids(
+    tmp_path: Path, scanner_options: dict[str, Any], with_metadata: bool
+) -> None:
+    payloads = [b"first", None, b"third", b"fourth"]
+    table = pa.table(
+        {"id": range(len(payloads)), "blob": blob_array(payloads)},
+        schema=pa.schema([pa.field("id", pa.int64()), blob_field("blob")]),
+    )
+    path = str(tmp_path / "stable.lance")
+    ds = lance.write_dataset(
+        table,
+        path,
+        data_storage_version="2.2",
+        enable_stable_row_ids=True,
+        max_rows_per_file=2,
+    )
+    expected = ds.to_table(with_row_address=with_metadata, **scanner_options)
+    expected_rows = expected.to_pylist()
+    for row in expected_rows:
+        row["blob"] = payloads[row["id"]]
+        if with_metadata:
+            row["_fragid"] = row["_rowaddr"] >> 32
+
+    rows = lr.read_lance(
+        path, scanner_options=scanner_options, with_metadata=with_metadata
+    ).take_all()
+    assert list(rows[0]) == list(expected_rows[0])
+    assert sorted(rows, key=lambda row: row["id"]) == expected_rows
+
+
 def test_blob_v2_take_blobs_ids_and_indices(tmp_path: Path) -> None:
     """Validate blob v2 take_blobs semantics for ids and indices selectors.
 
