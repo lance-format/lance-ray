@@ -22,11 +22,11 @@ def patch_memory_profiler() -> None:
     unconditionally, so we make construction non-fatal here.
     """
     try:
-        from ray.data._internal import util as ray_data_util
+        from ray.data._internal.util import MemoryProfiler
     except ImportError:
         return
 
-    original_init = ray_data_util.MemoryProfiler.__init__
+    original_init = MemoryProfiler.__init__
 
     def safe_init(self: Any, poll_interval_s: Optional[float]) -> None:
         self._poll_interval_s = poll_interval_s
@@ -41,13 +41,13 @@ def patch_memory_profiler() -> None:
 
     # Monkey-patching methods is the point of this module, so the
     # ``method-assign`` guard does not apply here.
-    ray_data_util.MemoryProfiler.__init__ = safe_init  # type: ignore[method-assign]
-    if hasattr(ray_data_util.MemoryProfiler, "_can_estimate_uss"):
+    MemoryProfiler.__init__ = safe_init  # type: ignore[method-assign]
+    if hasattr(MemoryProfiler, "_can_estimate_uss"):
 
         def _cannot_estimate_uss(self: Any) -> bool:
             return False
 
-        ray_data_util.MemoryProfiler._can_estimate_uss = _cannot_estimate_uss  # type: ignore[method-assign,assignment]
+        MemoryProfiler._can_estimate_uss = _cannot_estimate_uss  # type: ignore[method-assign,assignment]
 
 
 def patch_psutil_for_containers() -> None:

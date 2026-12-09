@@ -1,25 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
-import os
 from typing import Any, Optional
-from urllib.parse import urlsplit
 
 import lance
 from lance.fragment import FragmentMetadata
 
 from .pool import get_or_create_pool
-from .utils import get_namespace_kwargs, validate_uri_or_namespace
-
-
-def _absolute_uri(uri: str) -> str:
-    path = os.fspath(uri)
-    if urlsplit(path).scheme and not os.path.splitdrive(path)[0]:
-        return path
-    # Lance expands the current user's home in local paths.
-    if path == "~" or path.startswith(("~/", "~" + os.sep)):
-        path = os.path.expanduser(path)
-    return os.path.abspath(path)
+from .utils import _absolute_uri, get_namespace_kwargs, validate_uri_or_namespace
 
 
 def _partition_fragments(

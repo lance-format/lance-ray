@@ -11,6 +11,7 @@ import uuid
 from bisect import bisect_left
 from collections import deque
 from collections.abc import Callable
+from copy import copy
 from heapq import heappop, heappush
 from itertools import accumulate
 from typing import Any, Literal, Optional, TypeAlias, cast, get_args
@@ -18,8 +19,7 @@ from typing import Any, Literal, Optional, TypeAlias, cast, get_args
 import lance
 import pyarrow as pa
 import ray
-from lance import Index
-from lance.bitmap import Bitmap
+from lance import Index as Index
 from lance.dataset import IndexConfig, LanceDataset
 from lance.indices import IndicesBuilder
 from packaging import version
@@ -27,9 +27,13 @@ from ray.exceptions import ActorUnavailableError
 
 from .field_path import resolve_arrow_field_path, resolve_dataset_field_path
 from .utils import (
+    DatasetAnchor,
     get_namespace_kwargs,
     has_namespace_params,
+    open_anchor,
+    open_dataset,
     resolve_namespace_table,
+    share_anchor,
     validate_uri_or_namespace,
 )
 
@@ -48,20 +52,6 @@ _VectorIndexArtifactRefs: TypeAlias = (
 
 #: The closure a fragment handler factory hands to the worker pool.
 _FragmentHandler: TypeAlias = Callable[[list[int]], dict[str, Any]]
-
-
-def _dataset_load_kwargs(
-    storage_options: Optional[dict[str, Any]],
-    namespace_kwargs: dict[str, Any],
-    block_size: Optional[int],
-) -> dict[str, Any]:
-    kwargs: dict[str, Any] = {
-        "storage_options": storage_options,
-        **namespace_kwargs,
-    }
-    if block_size is not None:
-        kwargs["block_size"] = block_size
-    return kwargs
 
 
 def _index_exists(dataset: LanceDataset, name: str) -> bool:
@@ -371,7 +361,8 @@ _ScalarIndexType: TypeAlias = Literal[
     "RTREE",
 ]
 _SCALAR_INDEX_TYPES = get_args(_ScalarIndexType)
-_SCALAR_SEGMENT_INDEX_TYPES = frozenset(_SCALAR_INDEX_TYPES)
+# PyLance 15 also builds these IndexConfig forms through the segment API.
+_SCALAR_SEGMENT_INDEX_TYPES = frozenset((*_SCALAR_INDEX_TYPES, "FM", "MINHASHLSH"))
 
 
 def _scalar_index_type_name(index_type: str | IndexConfig) -> str | None:
@@ -383,17 +374,12 @@ def _scalar_index_type_name(index_type: str | IndexConfig) -> str | None:
 
 
 def _handle_scalar_segment_index(
-    dataset_uri: str,
+    anchor_ref: Any,
     column: str,
     index_type: _ScalarIndexType | IndexConfig,
     name: str,
     replace: bool,
     train: bool,
-    storage_options: Optional[dict[str, str]] = None,
-    block_size: Optional[int] = None,
-    namespace_impl: Optional[str] = None,
-    namespace_properties: Optional[dict[str, str]] = None,
-    table_id: Optional[list[str]] = None,
     **kwargs: Any,
 ) -> _FragmentHandler:
     """Create a fragment handler closure for scalar segment index builds."""
@@ -407,13 +393,7 @@ def _handle_scalar_segment_index(
                 if fragment_id < 0 or fragment_id > 0xFFFFFFFF:
                     raise ValueError(f"Invalid fragment_id: {fragment_id}")
 
-            namespace_kwargs = get_namespace_kwargs(
-                namespace_impl, namespace_properties, table_id
-            )
-            dataset = LanceDataset(
-                dataset_uri,
-                **_dataset_load_kwargs(storage_options, namespace_kwargs, block_size),
-            )
+            dataset = open_anchor(anchor_ref)
 
             available_fragments = {f.fragment_id for f in dataset.get_fragments()}
             invalid_fragments = set(fragment_ids) - available_fragments
@@ -426,16 +406,40 @@ def _handle_scalar_segment_index(
                 fragment_ids,
             )
 
-            segment_index = dataset.create_index_uncommitted(
-                column=column,
-                index_type=index_type,
-                name=name,
-                replace=replace,
-                train=train,
-                storage_options=storage_options,
-                fragment_ids=fragment_ids,
-                **kwargs,
-            )
+            if (
+                isinstance(index_type, IndexConfig)
+                and _scalar_index_type_name(index_type)
+                not in _SCALAR_SEGMENT_INDEX_TYPES
+            ):
+                # PyLance 15 routes custom IndexConfig through the vector path in
+                # create_index_uncommitted. Keep the typed segment returned by
+                # the native scalar call, which create_scalar_index discards.
+                options = {**kwargs, "fragment_ids": fragment_ids}
+                field, kind, _ = dataset._prepare_scalar_index_request(
+                    column, index_type, options
+                )
+                # The PyLance 15 stub omits the native train parameter.
+                stage = cast(Callable[..., Index], dataset._ds.create_index)
+                segment_index = stage(
+                    [field],
+                    kind,
+                    name,
+                    replace,
+                    train,
+                    dataset.initial_storage_options,
+                    options,
+                )
+            else:
+                segment_index = dataset.create_index_uncommitted(
+                    column=column,
+                    index_type=index_type,
+                    name=name,
+                    replace=replace,
+                    train=train,
+                    storage_options=dataset.initial_storage_options,
+                    fragment_ids=fragment_ids,
+                    **kwargs,
+                )
 
             logger.info(
                 "Fragment scalar segment index created successfully for fragments %s",
@@ -463,96 +467,6 @@ def _handle_scalar_segment_index(
     return func
 
 
-def _handle_fragment_index(
-    dataset_uri: str,
-    column: str,
-    index_type: _ScalarIndexType | IndexConfig,
-    name: str,
-    index_uuid: str,
-    replace: bool,
-    train: bool,
-    storage_options: Optional[dict[str, str]] = None,
-    block_size: Optional[int] = None,
-    namespace_impl: Optional[str] = None,
-    namespace_properties: Optional[dict[str, str]] = None,
-    table_id: Optional[list[str]] = None,
-    **kwargs: Any,
-) -> _FragmentHandler:
-    """Create a fragment handler closure for scalar index builds.
-
-    The returned callable can be used with :func:`Pool.map_async` to build
-    indices for specific fragments.
-    """
-
-    def func(fragment_ids: list[int]) -> dict[str, Any]:
-        try:
-            if not fragment_ids:
-                raise ValueError("fragment_ids cannot be empty")
-
-            for fragment_id in fragment_ids:
-                if fragment_id < 0 or fragment_id > 0xFFFFFFFF:
-                    raise ValueError(f"Invalid fragment_id: {fragment_id}")
-
-            namespace_kwargs = get_namespace_kwargs(
-                namespace_impl, namespace_properties, table_id
-            )
-
-            # Load dataset
-            dataset = LanceDataset(
-                dataset_uri,
-                **_dataset_load_kwargs(storage_options, namespace_kwargs, block_size),
-            )
-
-            available_fragments = {f.fragment_id for f in dataset.get_fragments()}
-            invalid_fragments = set(fragment_ids) - available_fragments
-            if invalid_fragments:
-                raise ValueError(f"Fragment IDs {invalid_fragments} do not exist")
-
-            logger.info(
-                "Building distributed scalar index for fragments %s using create_scalar_index",
-                fragment_ids,
-            )
-
-            dataset.create_scalar_index(
-                column=column,
-                index_type=index_type,
-                name=name,
-                replace=replace,
-                train=train,
-                index_uuid=index_uuid,
-                fragment_ids=fragment_ids,
-                **kwargs,
-            )
-
-            field_id = resolve_dataset_field_path(dataset, column).field_id
-
-            logger.info(
-                "Fragment scalar index created successfully for fragments %s",
-                fragment_ids,
-            )
-
-            return {
-                "status": "success",
-                "fragment_ids": fragment_ids,
-                "fields": [field_id],
-                "uuid": index_uuid,
-            }
-
-        except Exception as exc:  # pragma: no cover - exercised via integration tests
-            logger.error(
-                "Fragment scalar index task failed for fragments %s: %s",
-                fragment_ids,
-                exc,
-            )
-            return {
-                "status": "error",
-                "fragment_ids": fragment_ids,
-                "error": str(exc),
-            }
-
-    return func
-
-
 def merge_index_metadata_compat(
     dataset: LanceDataset,
     index_id: str,
@@ -566,6 +480,44 @@ def merge_index_metadata_compat(
         )
     except TypeError:
         return dataset.merge_index_metadata(index_id)  # type: ignore[call-arg]
+
+
+def _open_index_dataset(
+    uri: Optional[str | lance.LanceDataset],
+    storage_options: Optional[dict[str, str]],
+    namespace_impl: Optional[str],
+    namespace_properties: Optional[dict[str, str]],
+    table_id: Optional[list[str]],
+    block_size: Optional[int],
+) -> lance.LanceDataset:
+    if isinstance(uri, str | type(None)):
+        return open_dataset(
+            uri,
+            storage_options,
+            namespace_impl,
+            namespace_properties,
+            table_id,
+            block_size=block_size,
+        )
+    dataset = copy(uri)
+    if not storage_options or storage_options == dataset.initial_storage_options:
+        return dataset
+    # An explicit access override must reach staging and publication together.
+    # Verify the independently opened manifest before trusting another backend.
+    anchor = DatasetAnchor.from_dataset(
+        dataset,
+        namespace_impl,
+        namespace_properties,
+        table_id,
+        storage_options=storage_options,
+        block_size=block_size,
+    )
+    return anchor.open(
+        verify_snapshot=True,
+        namespace_client=dataset._namespace_client,
+        table_id=dataset._table_id,
+        namespace_client_managed_versioning=dataset._namespace_client_managed_versioning,
+    )
 
 
 def create_scalar_index(
@@ -594,7 +546,9 @@ def create_scalar_index(
         uri: Lance dataset or URI to build index on. Either uri OR
             (namespace_impl + table_id) must be provided. When passed a
             ``LanceDataset``, its dataset URI is retained so distributed
-            workers and the final commit stay on the same Lance branch.
+            workers and the final commit stay on the selected snapshot. For a
+            namespace-backed handle, pass its namespace parameters if workers need
+            credential renewal or catalog-managed manifest locations.
         column: Column name to index.
         index_type: Type of index to build ("BTREE", "BITMAP", "LABEL_LIST",
             "INVERTED", "FTS", "NGRAM", "ZONEMAP", "BLOOMFILTER", "RTREE")
@@ -672,42 +626,15 @@ def create_scalar_index(
                 f"{list(_SCALAR_INDEX_TYPES)}, not '{index_type}'"
             )
 
-        if index_type not in _SCALAR_SEGMENT_INDEX_TYPES:
-            raise ValueError(
-                "Distributed indexing currently supports "
-                f"{sorted(_SCALAR_SEGMENT_INDEX_TYPES)} index types, "
-                f"not '{index_type}'"
-            )
     elif not isinstance(index_type, IndexConfig):
         raise ValueError(
             "index_type must be a string literal or IndexConfig object, got "
             f"{type(index_type)}"
         )
 
-    # Note: Ray initialization is now handled by the Pool, following the pattern from io.py
-    # This removes the need for explicit ray.init() calls
-
-    if isinstance(uri, str | type(None)):
-        # Resolve URI and get storage options from namespace if provided.
-        dataset_uri, merged_storage_options = resolve_namespace_table(
-            uri, storage_options, namespace_impl, namespace_properties, table_id
-        )
-        namespace_kwargs = get_namespace_kwargs(
-            namespace_impl, namespace_properties, table_id
-        )
-        dataset = LanceDataset(
-            dataset_uri,
-            **_dataset_load_kwargs(
-                merged_storage_options, namespace_kwargs, block_size
-            ),
-        )
-    else:
-        dataset = uri
-        dataset_uri = dataset.uri
-        merged_storage_options = (
-            storage_options or getattr(dataset, "_storage_options", None) or {}
-        )
-        namespace_kwargs = {}
+    dataset = _open_index_dataset(
+        uri, storage_options, namespace_impl, namespace_properties, table_id, block_size
+    )
 
     try:
         resolved_column = resolve_dataset_field_path(dataset, column)
@@ -763,29 +690,13 @@ def create_scalar_index(
                 # For other index types, skip strict validation to maintain compatibility
                 pass
 
-    use_segment_workflow = (
-        _scalar_index_type_name(index_type) in _SCALAR_SEGMENT_INDEX_TYPES
-    )
-
     if name is None:
         name = f"{column}_idx"
 
-    if _index_exists(dataset, name):
-        if not replace:
-            raise ValueError(
-                f"Index with name '{name}' already exists. Set replace=True "
-                "to replace it."
-            )
-        if not use_segment_workflow:
-            # Lance 4.0.0: fragment_ids + replace=True may hit an unimplemented path.
-            # Keep the existing driver-side replacement behavior for the legacy workflow.
-            dataset.drop_index(name)
-            dataset = LanceDataset(
-                dataset_uri,
-                **_dataset_load_kwargs(
-                    merged_storage_options, namespace_kwargs, block_size
-                ),
-            )
+    if not replace and _index_exists(dataset, name):
+        raise ValueError(
+            f"Index with name '{name}' already exists. Set replace=True to replace it."
+        )
 
     fragments = dataset.get_fragments()
     if not fragments:
@@ -823,36 +734,24 @@ def create_scalar_index(
             len(fragment_batches),
         )
 
-    def create_fragment_handler() -> Any:
-        if use_segment_workflow:
-            return _handle_scalar_segment_index(
-                dataset_uri=dataset_uri,
-                column=column,
-                index_type=index_type,
-                name=name,
-                replace=replace,
-                train=train,
-                storage_options=merged_storage_options,
-                block_size=block_size,
-                namespace_impl=namespace_impl,
-                namespace_properties=namespace_properties,
-                table_id=table_id,
-                **kwargs,
-            )
+    anchor_ref = share_anchor(
+        DatasetAnchor.from_dataset(
+            dataset,
+            namespace_impl,
+            namespace_properties,
+            table_id,
+            block_size=block_size,
+        )
+    )
 
-        return _handle_fragment_index(
-            dataset_uri=dataset_uri,
+    def create_fragment_handler() -> Any:
+        return _handle_scalar_segment_index(
+            anchor_ref=anchor_ref,
             column=column,
             index_type=index_type,
             name=name,
-            index_uuid=index_id,
-            replace=False,
+            replace=replace,
             train=train,
-            storage_options=merged_storage_options,
-            block_size=block_size,
-            namespace_impl=namespace_impl,
-            namespace_properties=namespace_properties,
-            table_id=table_id,
             **kwargs,
         )
 
@@ -877,79 +776,27 @@ def create_scalar_index(
         error_messages = [r["error"] for r in failed_results]
         raise RuntimeError(f"Index building failed: {'; '.join(error_messages)}")
 
-    # Reload dataset to get the latest state after fragment index creation
-    dataset = LanceDataset(
-        dataset_uri,
-        **_dataset_load_kwargs(merged_storage_options, namespace_kwargs, block_size),
-    )
-
     successful_results = [r for r in results if r["status"] == "success"]
     if not successful_results:
         raise RuntimeError("No successful index creation results found")
 
-    if use_segment_workflow:
-        logger.info(
-            "Phase 2: Committing scalar distributed index segments for index '%s'",
-            name,
-        )
-
-        updated_dataset = dataset.commit_existing_index_segments(
-            index_name=name,
-            column=column,
-            segments=[r["segment_index"] for r in successful_results],
-        )
-
-        logger.info(
-            "Successfully created distributed scalar segment index '%s'",
-            name,
-        )
-        logger.info(
-            "Fragments: %d, Segments: %d, Workers: %d",
-            len(fragment_ids_to_use),
-            len(fragment_batches),
-            pool_workers,
-        )
-        return updated_dataset
-
-    logger.info("Phase 2: Merging index metadata for index ID: %s", index_id)
-    # Convert IndexConfig to string for merge_index_metadata which expects a string
-    # (lance's create_scalar_index converts IndexConfig to "scalar" internally)
-    index_type_str = "scalar" if isinstance(index_type, IndexConfig) else index_type
-    merge_index_metadata_compat(dataset, index_id, index_type=index_type_str, **kwargs)
-
-    logger.info("Phase 3: Creating and committing scalar index '%s'", name)
-
-    fields = successful_results[0]["fields"]
-
-    index = Index(
-        uuid=index_id,
-        name=name,
-        fields=fields,
-        dataset_version=dataset.version,
-        fragment_ids=Bitmap(fragment_ids_to_use),
-        index_version=0,
+    logger.info(
+        "Phase 2: Committing scalar distributed index segments for index '%s'",
+        name,
     )
 
-    create_index_op = lance.LanceOperation.CreateIndex(
-        new_indices=[index],
-        removed_indices=[],
-    )
-
-    updated_dataset = lance.LanceDataset.commit(
-        dataset_uri,
-        create_index_op,
-        read_version=dataset.version,
-        storage_options=merged_storage_options,
-        **namespace_kwargs,
+    updated_dataset = dataset.commit_existing_index_segments(
+        index_name=name,
+        column=column,
+        segments=[r["segment_index"] for r in successful_results],
     )
 
     logger.info(
-        "Successfully created distributed scalar index '%s' with three-phase workflow",
+        "Successfully created distributed scalar segment index '%s'",
         name,
     )
     logger.info(
-        "Index ID: %s, Fragments: %d, Segments: %d, Workers: %d",
-        index_id,
+        "Fragments: %d, Segments: %d, Workers: %d",
         len(fragment_ids_to_use),
         len(fragment_batches),
         pool_workers,
@@ -1295,7 +1142,7 @@ def _pin_lance_cpu_threads() -> None:
 
 
 def _handle_vector_fragment_index(
-    dataset_uri: str,
+    anchor_ref: Any,
     column: str,
     index_type: str,
     name: str,
@@ -1307,11 +1154,6 @@ def _handle_vector_fragment_index(
     ivf_centroids: _VectorIndexArtifactRef,
     pq_codebook: _VectorIndexArtifactRef,
     sample_rate: int = 256,
-    storage_options: Optional[dict[str, str]] = None,
-    block_size: Optional[int] = None,
-    namespace_impl: Optional[str] = None,
-    namespace_properties: Optional[dict[str, str]] = None,
-    table_id: Optional[list[str]] = None,
     **kwargs: Any,
 ) -> _FragmentHandler:
     """Create a fragment handler closure for vector index builds."""
@@ -1326,13 +1168,7 @@ def _handle_vector_fragment_index(
                 if fragment_id < 0 or fragment_id > 0xFFFFFFFF:
                     raise ValueError(f"Invalid fragment_id: {fragment_id}")
 
-            namespace_kwargs = get_namespace_kwargs(
-                namespace_impl, namespace_properties, table_id
-            )
-            dataset = LanceDataset(
-                dataset_uri,
-                **_dataset_load_kwargs(storage_options, namespace_kwargs, block_size),
-            )
+            dataset = open_anchor(anchor_ref)
             available_fragments = {f.fragment_id for f in dataset.get_fragments()}
             invalid_fragments = set(fragment_ids) - available_fragments
             if invalid_fragments:
@@ -1361,7 +1197,7 @@ def _handle_vector_fragment_index(
                 pq_codebook=resolved_pq_codebook,  # type: ignore[arg-type]
                 num_sub_vectors=num_sub_vectors,
                 sample_rate=sample_rate,
-                storage_options=storage_options,
+                storage_options=dataset.initial_storage_options,
                 train=True,
                 fragment_ids=fragment_ids,
                 **kwargs,
@@ -1410,9 +1246,7 @@ def _train_vector_index_models(
 
     ``build_kwargs`` are the extra :func:`create_index` keywords
     (``max_iters``, ``num_bits``, ``rabitq_model``). Runs on the driver, or as
-    a Ray task when :func:`create_index` is given ``training_ray_remote_args``:
-    a ``LanceDataset`` pickles with its version and manifest, so the task sees
-    exactly the data the build was planned on.
+    a Ray task on the same snapshot when ``training_ray_remote_args`` is set.
     """
     max_iters = build_kwargs.get("max_iters")
     num_bits = build_kwargs.get("num_bits")
@@ -1486,6 +1320,10 @@ def _train_vector_index_models(
     }
 
 
+def _train_worker_models(anchor: DatasetAnchor, **kwargs: Any) -> dict[str, Any]:
+    return _train_vector_index_models(anchor.open(), **kwargs)
+
+
 def create_index(
     uri: Optional[str | lance.LanceDataset] = None,
     column: str = "",
@@ -1519,7 +1357,9 @@ def create_index(
     vector index families supported by Lance's distributed merge pipeline.
 
     Args:
-        uri: Lance dataset or URI to build index on
+        uri: Lance dataset or URI to build the index on. A dataset handle keeps
+            its selected snapshot. Pass its namespace parameters for worker
+            credential renewal or catalog-managed manifest locations.
         column: Column name to index
         index_type: Type of index to build (e.g., "IVF_PQ", "IVF_RQ",
             "IVF_HNSW_PQ")
@@ -1587,37 +1427,9 @@ def create_index(
     index_id = str(uuid.uuid4())
     logger.info("Starting distributed vector index build with ID: %s", index_id)
 
-    merged_storage_options: dict[str, Any] = {}
-    if storage_options:
-        merged_storage_options.update(storage_options)
-
-    if isinstance(uri, str | type(None)):
-        # URI or namespace mode
-        validate_uri_or_namespace(uri, namespace_impl, table_id)
-
-        # Resolve URI and storage options from namespace if provided
-        uri, merged_storage_options = resolve_namespace_table(
-            uri, storage_options, namespace_impl, namespace_properties, table_id
-        )
-        dataset_uri = uri
-        namespace_kwargs = get_namespace_kwargs(
-            namespace_impl, namespace_properties, table_id
-        )
-        dataset_obj = LanceDataset(
-            dataset_uri,
-            **_dataset_load_kwargs(
-                merged_storage_options, namespace_kwargs, block_size
-            ),
-        )
-    else:
-        # LanceDataset object passed directly
-        dataset_obj = uri
-        dataset_uri = dataset_obj.uri
-        if not merged_storage_options:
-            merged_storage_options = (
-                getattr(dataset_obj, "_storage_options", None) or {}
-            )
-        namespace_kwargs = {}
+    dataset_obj = _open_index_dataset(
+        uri, storage_options, namespace_impl, namespace_properties, table_id, block_size
+    )
 
     try:
         resolved_column = resolve_arrow_field_path(dataset_obj.schema, column)
@@ -1666,6 +1478,15 @@ def create_index(
         "accelerator": accelerator,
         "build_kwargs": index_build_kwargs,
     }
+    anchor_ref = share_anchor(
+        DatasetAnchor.from_dataset(
+            dataset_obj,
+            namespace_impl,
+            namespace_properties,
+            table_id,
+            block_size=block_size,
+        )
+    )
     if training_ray_remote_args is None:
         phase1 = _train_vector_index_models(dataset_obj, **training_kwargs)
     else:
@@ -1673,9 +1494,9 @@ def create_index(
             "Phase 1: Training on a Ray worker with options %s",
             training_ray_remote_args,
         )
-        train_fn: Any = _train_vector_index_models
+        train_fn: Any = _train_worker_models
         train_task = ray.remote(train_fn).options(**training_ray_remote_args)
-        phase1 = ray.get(train_task.remote(dataset_obj, **training_kwargs))
+        phase1 = ray.get(train_task.remote(anchor_ref, **training_kwargs))
 
     ivf_centroids_artifact = phase1["ivf_centroids"]
     pq_codebook_artifact = phase1["pq_codebook"]
@@ -1713,7 +1534,7 @@ def create_index(
             )
         )
         return _handle_vector_fragment_index(
-            dataset_uri=dataset_uri,
+            anchor_ref=anchor_ref,
             column=column,
             index_type=index_type_name,
             name=name,
@@ -1725,11 +1546,6 @@ def create_index(
             sample_rate=sample_rate,
             ivf_centroids=shared_ivf_centroids,
             pq_codebook=shared_pq_codebook,
-            storage_options=merged_storage_options,
-            block_size=block_size,
-            namespace_impl=namespace_impl,
-            namespace_properties=namespace_properties,
-            table_id=table_id,
             **index_build_kwargs,
         )
 
@@ -1746,11 +1562,6 @@ def create_index(
     if failed_results:
         error_messages = [r["error"] for r in failed_results if "error" in r]
         raise RuntimeError("Vector index building failed: " + "; ".join(error_messages))
-
-    dataset_obj = LanceDataset(
-        dataset_uri,
-        **_dataset_load_kwargs(merged_storage_options, namespace_kwargs, block_size),
-    )
 
     logger.info(
         "Phase 3: Building and committing index segments for vector index '%s'",

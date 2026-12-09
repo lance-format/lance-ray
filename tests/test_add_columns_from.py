@@ -4,7 +4,7 @@ import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional, cast
+from typing import Any, cast
 
 import lance
 import lance_ray as lr
@@ -252,56 +252,34 @@ class TestAddColumnsFrom:
         assert uri == "s3://bucket-a/table-a.lance"
         assert storage_options == {"access_key_id": "local-ak"}
 
-    def test_namespace_args_preserved_for_read_lance(
-        self, monkeypatch: pytest.MonkeyPatch
+    def test_managed_namespace_read_and_merge_share_one_snapshot(
+        self, tmp_path: Path
     ) -> None:
-        calls = {}
+        import lance_namespace as ln
 
-        class FakeRayDataset:
-            def map_batches(
-                self, fn: Any, batch_format: Optional[str] = None
-            ) -> "FakeRayDataset":
-                calls["map_batches"] = {
-                    "fn": fn,
-                    "batch_format": batch_format,
-                }
-                return self
-
-        def fake_read_lance(*args: Any, **kwargs: Any) -> "FakeRayDataset":
-            calls["read_lance"] = {"args": args, "kwargs": kwargs}
-            return FakeRayDataset()
-
-        def fake_merge_columns_from(*args: Any, **kwargs: Any) -> None:
-            calls["merge_columns_from"] = {"args": args, "kwargs": kwargs}
-
-        monkeypatch.setattr("lance_ray.io.read_lance", fake_read_lance)
-        monkeypatch.setattr("lance_ray.io.merge_columns_from", fake_merge_columns_from)
-
-        def add_double(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
-            return {"doubled": [int(x) * 2 for x in batch["value"]]}
-
-        lr.add_columns_from(
-            transform=add_double,
-            storage_options={"region": "us-east-1"},
-            namespace_impl="rest",
-            namespace_properties={"uri": "http://127.0.0.1:9101/lance"},
-            table_id=["lance_catalog", "sales", "orders"],
-        )
-
-        read_kwargs = calls["read_lance"]["kwargs"]
-        assert calls["read_lance"]["args"] == (None,)
-        assert read_kwargs["namespace_impl"] == "rest"
-        assert read_kwargs["namespace_properties"] == {
-            "uri": "http://127.0.0.1:9101/lance"
+        props = {
+            "root": str(tmp_path),
+            "manifest_enabled": "true",
+            "table_version_tracking_enabled": "true",
         }
-        assert read_kwargs["table_id"] == ["lance_catalog", "sales", "orders"]
-        assert read_kwargs["storage_options"] == {"region": "us-east-1"}
-        assert read_kwargs["with_metadata"] is True
-
-        merge_kwargs = calls["merge_columns_from"]["kwargs"]
-        assert calls["merge_columns_from"]["args"][0] is None
-        assert merge_kwargs["namespace_impl"] == "rest"
-        assert merge_kwargs["table_id"] == ["lance_catalog", "sales", "orders"]
+        ns = ln.connect("dir", props)
+        tid = ["events"]
+        ds = lance.write_dataset(
+            pa.table({"value": [2, 3, 4]}),
+            namespace_client=ns,
+            table_id=tid,
+            max_rows_per_file=2,
+        )
+        assert ns.describe_table(ln.DescribeTableRequest(id=tid)).managed_versioning
+        lr.add_columns_from(
+            namespace_impl="dir",
+            namespace_properties=props,
+            table_id=tid,
+            transform=lambda batch: {"doubled": [v * 2 for v in batch["value"]]},
+        )
+        latest = lance.dataset(namespace_client=ns, table_id=tid)
+        assert latest.version == ds.version + 1
+        assert latest.to_table()["doubled"].to_pylist() == [4, 6, 8]
 
     def test_uri_and_namespace_are_mutually_exclusive(self) -> None:
         def add_double(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:

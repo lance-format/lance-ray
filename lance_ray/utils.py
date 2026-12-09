@@ -1,10 +1,13 @@
 import os
 import sys
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
+    import lance
     from lance_namespace import LanceNamespace
 
 T = TypeVar("T")
@@ -13,6 +16,15 @@ T = TypeVar("T")
 _NAMESPACE_CACHE_SIZE = int(os.environ.get("LANCE_RAY_NAMESPACE_CACHE_SIZE", "16"))
 
 _PYLANCE_5 = (5, 0, 0)
+
+
+def _absolute_uri(uri: str) -> str:
+    path = os.fspath(uri)
+    if urlsplit(path).scheme and not os.path.splitdrive(path)[0]:
+        return path
+    if path == "~" or path.startswith(("~/", "~" + os.sep)):
+        path = os.path.expanduser(path)
+    return os.path.abspath(path)
 
 
 def normalize_initial_bases(
@@ -316,6 +328,192 @@ def get_namespace_kwargs(
             kwargs["storage_options_provider"] = provider
 
     return kwargs
+
+
+def open_dataset(
+    uri: Optional[str],
+    storage_options: Optional[dict[str, Any]],
+    namespace_impl: Optional[str],
+    namespace_properties: Optional[dict[str, str]],
+    table_id: Optional[list[str]],
+    *,
+    dataset_options: Optional[dict[str, Any]] = None,
+    **options: Any,
+) -> "lance.LanceDataset":
+    import lance
+
+    if (namespace_impl is None) != (table_id is None):
+        raise ValueError("namespace_impl and table_id must be provided together")
+    if namespace_properties is not None and namespace_impl is None:
+        raise ValueError("namespace_properties requires namespace_impl and table_id")
+    validate_uri_or_namespace(uri, namespace_impl, table_id)
+    kwargs = dict(dataset_options or {})
+    kwargs.update(options, uri=uri, storage_options=storage_options)
+    kwargs.update(get_namespace_kwargs(namespace_impl, namespace_properties, table_id))
+    return lance.dataset(**kwargs)
+
+
+@dataclass(frozen=True)
+class DatasetAnchor:
+    """Serializable worker open for the exact snapshot selected by the driver."""
+
+    uri: str = field(repr=False)
+    version: int
+    options: dict[str, Any] = field(repr=False)
+    namespace_impl: Optional[str] = field(default=None, repr=False)
+    namespace_properties: Optional[dict[str, str]] = field(default=None, repr=False)
+    table_id: Optional[list[str]] = field(default=None, repr=False)
+
+    # PyLance 15 needs the table root to route managed manifest lookups to a branch.
+    managed_branch: Optional[tuple[str, str]] = field(default=None, repr=False)
+    transaction_uuid: Optional[str] = field(default=None, repr=False)
+
+    @classmethod
+    def from_dataset(
+        cls,
+        ds: "lance.LanceDataset",
+        namespace_impl: Optional[str] = None,
+        namespace_properties: Optional[dict[str, str]] = None,
+        table_id: Optional[list[str]] = None,
+        **open_options: Any,
+    ) -> "DatasetAnchor":
+        from copy import deepcopy
+
+        reconnect = any(
+            value is not None
+            for value in (namespace_impl, namespace_properties, table_id)
+        )
+        if reconnect:
+            if ds._namespace_client is None:
+                raise ValueError(
+                    "Namespace arguments require a namespace-backed dataset"
+                )
+            if table_id != ds._table_id or namespace_impl is None:
+                raise ValueError(
+                    "Pass namespace_impl, namespace_properties and the dataset's "
+                    "table_id so workers can reconnect to its namespace"
+                )
+            client = get_or_create_namespace(namespace_impl, namespace_properties)
+            if client is not ds._namespace_client and (
+                client is None
+                or client.namespace_id() != ds._namespace_client.namespace_id()
+            ):
+                raise ValueError("The dataset and worker namespace must match")
+        # PyLance 15 retains the input URI after a cross-branch checkout.
+        # The native handle exposes the resolved branch URI on reconfiguration.
+        uri = _absolute_uri(ds._ds._reconfigure().uri)
+        managed = ds._namespace_client_managed_versioning
+        managed_branch = None
+        if managed and "/tree/" in uri.replace("\\", "/"):
+            root = ds.checkout_version((None, None))
+            root_uri = _absolute_uri(root._ds._reconfigure().uri)
+            if root_uri != uri:
+                # Lance stores a branch at <root>/tree/<branch>, before any URI query.
+                root_path = urlsplit(root_uri.replace("\\", "/")).path.rstrip("/")
+                path = urlsplit(uri.replace("\\", "/")).path
+                prefix = root_path + "/tree/"
+                if not path.startswith(prefix):
+                    raise ValueError(
+                        "The managed branch does not belong to the planned table"
+                    )
+                managed_branch = (root_uri, path[len(prefix) :])
+        raw_client = ds._namespace_client is not None and not reconnect
+        transaction = None
+        if (
+            managed_branch
+            or (raw_client and managed)
+            or "storage_options" in open_options
+        ):
+            transaction = ds.read_transaction(ds.version)
+        anchor = cls(
+            uri=uri,
+            version=ds.version,
+            options=deepcopy(
+                {
+                    "storage_options": ds.latest_storage_options()
+                    if raw_client
+                    else ds.initial_storage_options,
+                    "base_store_params": ds._base_store_params,
+                    "serialized_manifest": ds._ds.serialized_manifest(),
+                    "read_params": ds._read_params,
+                    "default_scan_options": ds._default_scan_options,
+                    "namespace_client_managed_versioning": managed and reconnect,
+                    **open_options,
+                }
+            ),
+            namespace_impl=namespace_impl,
+            namespace_properties=deepcopy(namespace_properties),
+            table_id=deepcopy(table_id),
+            managed_branch=managed_branch,
+            transaction_uuid=transaction.uuid if transaction is not None else None,
+        )
+        if raw_client and managed:
+            # Native namespace clients cannot be pickled. Preserve storage-only
+            # reads where the canonical manifest is independently accessible.
+            try:
+                anchor.open(verify_snapshot=True)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise ValueError(
+                    "Pass namespace_impl, namespace_properties and table_id "
+                    "to read this managed snapshot on workers"
+                ) from exc
+        return anchor
+
+    def _check_snapshot(self, ds: "lance.LanceDataset") -> None:
+        if ds._ds.serialized_manifest() == self.options["serialized_manifest"]:
+            return
+        if self.transaction_uuid is not None:
+            transaction = ds.read_transaction(self.version)
+            if transaction is not None and transaction.uuid == self.transaction_uuid:
+                return
+        raise RuntimeError(
+            "The independently opened snapshot differs from the planned one"
+        )
+
+    def open(
+        self, *, verify_snapshot: bool = False, **driver_options: Any
+    ) -> "lance.LanceDataset":
+        import lance
+
+        options = {
+            **self.options,
+            **get_namespace_kwargs(
+                self.namespace_impl, self.namespace_properties, self.table_id
+            ),
+            **driver_options,
+        }
+        if self.managed_branch is not None and options.get(
+            "namespace_client_managed_versioning"
+        ):
+            root_uri, branch = self.managed_branch
+            options.pop("serialized_manifest")
+            root = lance.LanceDataset(root_uri, **options)
+            selected = root.checkout_version((branch, self.version))
+        else:
+            if verify_snapshot:
+                options.pop("serialized_manifest")
+            selected = lance.LanceDataset(self.uri, version=self.version, **options)
+            if not verify_snapshot:
+                return selected
+        self._check_snapshot(selected)
+        return selected
+
+
+def share_anchor(anchor: DatasetAnchor) -> Any:
+    import ray
+
+    return ray.put(anchor)
+
+
+def open_anchor(anchor_or_ref: Any) -> "lance.LanceDataset":
+    import ray
+
+    anchor: DatasetAnchor = (
+        ray.get(anchor_or_ref)
+        if isinstance(anchor_or_ref, ray.ObjectRef)
+        else anchor_or_ref
+    )
+    return anchor.open()
 
 
 def get_write_fragments_kwargs(

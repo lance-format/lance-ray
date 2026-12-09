@@ -2,27 +2,23 @@ import logging
 from collections.abc import Callable
 from typing import Any, Optional
 
-import lance
 from lance.lance import CompactionMetrics
 from lance.optimize import Compaction, CompactionOptions, CompactionTask
 from ray.util.multiprocessing import Pool
 
 from .utils import (
-    get_namespace_kwargs,
+    DatasetAnchor,
     get_or_create_namespace,
-    resolve_namespace_table,
-    validate_uri_or_namespace,
+    open_anchor,
+    open_dataset,
+    share_anchor,
 )
 
 logger = logging.getLogger(__name__)
 
 
 def _handle_compaction_task(
-    dataset_uri: str,
-    storage_options: Optional[dict[str, str]] = None,
-    namespace_impl: Optional[str] = None,
-    namespace_properties: Optional[dict[str, str]] = None,
-    table_id: Optional[list[str]] = None,
+    anchor_ref: Any,
 ) -> Callable[[CompactionTask], dict[str, Any]]:
     """
     Create a function to handle compaction task execution for use with Pool.
@@ -41,16 +37,14 @@ def _handle_compaction_task(
             Dictionary with status and result information
         """
         try:
-            namespace_kwargs = get_namespace_kwargs(
-                namespace_impl, namespace_properties, table_id
-            )
-
-            # Load dataset
-            dataset = lance.LanceDataset(
-                dataset_uri,
-                storage_options=storage_options,
-                **namespace_kwargs,
-            )
+            # The plan was built on the driver's snapshot; refuse a task that
+            # belongs to a different version instead of silently rewriting it.
+            dataset = open_anchor(anchor_ref)
+            if task.read_version != dataset.version:
+                raise ValueError(
+                    f"Compaction task was planned for version {task.read_version} "
+                    f"but the shared snapshot is version {dataset.version}"
+                )
 
             logger.info(f"Executing compaction task for fragments {task.fragments}")
 
@@ -85,6 +79,7 @@ def compact_files(
     compaction_options: Optional[CompactionOptions] = None,
     num_workers: int = 4,
     storage_options: Optional[dict[str, str]] = None,
+    base_store_params: Optional[dict[str, dict[str, str]]] = None,
     namespace_impl: Optional[str] = None,
     namespace_properties: Optional[dict[str, str]] = None,
     ray_remote_args: Optional[dict[str, Any]] = None,
@@ -104,6 +99,9 @@ def compact_files(
         compaction_options: Options for the compaction operation.
         num_workers: Number of Ray workers to use (default: 4).
         storage_options: Storage options for the dataset.
+        base_store_params: Runtime-only storage options keyed by registered
+            base path URI. Needed when the dataset references BlobV2 data
+            outside the dataset root.
         namespace_impl: The namespace implementation type (e.g., "rest", "dir").
             Used together with table_id for resolving the dataset location and
             credentials vending in distributed workers.
@@ -118,22 +116,13 @@ def compact_files(
         ValueError: If input parameters are invalid.
         RuntimeError: If compaction fails.
     """
-    validate_uri_or_namespace(uri, namespace_impl, table_id)
-
-    # Resolve URI and get storage options from namespace if provided
-    uri, merged_storage_options = resolve_namespace_table(
-        uri, storage_options, namespace_impl, namespace_properties, table_id
-    )
-
-    namespace_kwargs = get_namespace_kwargs(
-        namespace_impl, namespace_properties, table_id
-    )
-
-    # Load dataset
-    dataset = lance.LanceDataset(
+    dataset = open_dataset(
         uri,
-        storage_options=merged_storage_options,
-        **namespace_kwargs,
+        storage_options,
+        namespace_impl,
+        namespace_properties,
+        table_id,
+        base_store_params=base_store_params,
     )
 
     logger.info("Starting distributed compaction")
@@ -152,27 +141,15 @@ def compact_files(
         num_workers = compaction_plan.num_tasks()
         logger.info(f"Adjusted num_workers to {num_workers} to match task count")
 
-    # Step 2: Execute tasks in parallel using Ray Pool
+    # Capture the snapshot before allocating worker processes.
+    anchor = DatasetAnchor.from_dataset(
+        dataset, namespace_impl, namespace_properties, table_id
+    )
+    task_handler = _handle_compaction_task(share_anchor(anchor))
+
     pool = Pool(processes=num_workers, ray_remote_args=ray_remote_args)
-
-    # Create the task handler function
-    task_handler = _handle_compaction_task(
-        dataset_uri=uri,
-        storage_options=merged_storage_options,
-        namespace_impl=namespace_impl,
-        namespace_properties=namespace_properties,
-        table_id=table_id,
-    )
-
-    # Submit tasks using Pool.map_async
-    rst_futures = pool.map_async(
-        task_handler,
-        compaction_plan.tasks,
-        chunksize=1,
-    )
-
-    # Wait for results
     try:
+        rst_futures = pool.map_async(task_handler, compaction_plan.tasks, chunksize=1)
         results = rst_futures.get()
     except Exception as e:
         raise RuntimeError(f"Failed to complete distributed compaction: {e}") from e
@@ -213,6 +190,7 @@ def compact_database(
     compaction_options: Optional[CompactionOptions] = None,
     num_workers: int = 4,
     storage_options: Optional[dict[str, str]] = None,
+    base_store_params: Optional[dict[str, dict[str, str]]] = None,
     ray_remote_args: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     """
@@ -231,6 +209,8 @@ def compact_database(
         compaction_options: Options for the compaction operation (used for every table).
         num_workers: Number of Ray workers per table (default: 4).
         storage_options: Storage options for the datasets.
+        base_store_params: Runtime-only storage options keyed by registered
+            base path URI, applied to every table in the database.
         ray_remote_args: Options for Ray tasks (e.g. num_cpus, resources).
 
     Returns:
@@ -301,6 +281,7 @@ def compact_database(
                 compaction_options=compaction_options,
                 num_workers=num_workers,
                 storage_options=storage_options,
+                base_store_params=base_store_params,
                 namespace_impl=namespace_impl,
                 namespace_properties=namespace_properties,
                 ray_remote_args=ray_remote_args,

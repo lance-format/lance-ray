@@ -1,0 +1,433 @@
+"""Regression tests for one driver-resolved dataset snapshot per distributed job."""
+
+from pathlib import Path
+from typing import Any, cast
+
+import lance
+import lance_ray as lr
+import lance_ray.compaction as compaction_module
+import lance_ray.io as io_module
+import pyarrow as pa
+import pytest
+from lance import Blob, DatasetBasePath, blob_array, blob_field
+from lance.commit import CommitConflictError
+from lance.optimize import Compaction
+from lance_ray.utils import DatasetAnchor, open_anchor, share_anchor
+
+
+def _ten_rows(path: Path) -> None:
+    lance.write_dataset(
+        pa.table({"id": list(range(10))}), str(path), max_rows_per_file=5
+    )
+
+
+def _column_ids(table: pa.Table, name: str = "id") -> list[int]:
+    return sorted(cast("list[int]", table.column(name).to_pylist()))
+
+
+def _ids(path: Path) -> list[int]:
+    return _column_ids(lance.dataset(str(path)).to_table())
+
+
+def test_merge_columns_from_conflict_does_not_resurrect_deleted_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A conflict retry must never rebase stale Merge metadata onto a newer version."""
+    path = tmp_path / "retry.lance"
+    _ten_rows(path)
+
+    original_commit = lance.LanceDataset.commit
+    commit_versions: list[int | None] = []
+
+    def commit_spy(
+        base_uri: Any, op: Any, read_version: int | None = None, **kwargs: Any
+    ) -> Any:
+        commit_versions.append(read_version)
+        if len(commit_versions) == 1:
+            lance.dataset(str(path)).delete("id = 1")
+        return original_commit(base_uri, op, read_version=read_version, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(commit_spy))
+
+    def add_col(batch: Any) -> dict[str, Any]:
+        return {
+            "new_col": [int(x) * 10 for x in batch["id"]],
+            "_rowaddr": batch["_rowaddr"],
+        }
+
+    ray_ds = lr.read_lance(str(path), with_metadata=True).map_batches(add_col)
+    with pytest.raises(CommitConflictError):
+        lr.merge_columns_from(str(path), ray_ds)
+
+    # Every attempt stays on the version the driver planned; no reopen/rebase.
+    assert commit_versions == [1]
+    after = lance.dataset(str(path))
+    assert _column_ids(after.to_table()) == [0, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert "new_col" not in after.schema.names
+
+
+def test_add_columns_keeps_branch_when_tag_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "table"
+    _ten_rows(path)
+    main = lance.dataset(path)
+    branch = main.create_branch("feature")
+    branch.delete("id = 1")
+    main.delete("id = 0")
+    main.tags.create("selected", ("feature", branch.version))
+    assert main.version == branch.version
+
+    def move_tag(anchor: DatasetAnchor) -> Any:
+        main.tags.update("selected", main.version)
+        return share_anchor(anchor)
+
+    monkeypatch.setattr(io_module, "share_anchor", move_tag)
+
+    def transform(batch: pa.RecordBatch) -> pa.RecordBatch:
+        return pa.record_batch([batch.column("id")], names=["copied"])
+
+    lr.add_columns(
+        str(path), transform=transform, read_version="selected", concurrency=2
+    )
+    result = main.checkout_version(("feature", None)).to_table()
+    assert _column_ids(result, "copied") == [0, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert "copied" not in lance.dataset(path).schema.names
+
+
+def test_anchor_preserves_worker_open_options(tmp_path: Path) -> None:
+    path = tmp_path / "table"
+    _ten_rows(path)
+    params = {"s3://external": {"token": "secret"}}
+    ds = lance.dataset(
+        path,
+        version=1,
+        base_store_params=params,
+        default_scan_options={"filter": "id < 2"},
+    )
+    anchor = DatasetAnchor.from_dataset(ds)
+    worker = open_anchor(share_anchor(anchor))
+    assert worker._base_store_params == params
+    assert _column_ids(worker.to_table()) == [0, 1]
+    assert str(path) not in repr(anchor) and "secret" not in repr(anchor)
+
+
+def test_compaction_worker_uses_planned_snapshot(tmp_path: Path) -> None:
+    path = tmp_path / "compact"
+    _ten_rows(path)
+    ds = lance.dataset(path)
+    task = Compaction.plan(ds, {}).tasks[0]
+    planned = share_anchor(DatasetAnchor.from_dataset(ds))
+    ds.delete("id = 1")
+
+    result = compaction_module._handle_compaction_task(planned)(task)
+    assert result["status"] == "success"
+    assert result["result"].read_version == task.read_version
+    wrong_version = share_anchor(DatasetAnchor.from_dataset(ds))
+    rejected = compaction_module._handle_compaction_task(wrong_version)(task)
+    assert rejected["status"] == "error"
+    assert f"planned for version {task.read_version}" in rejected["error"]
+
+
+def test_public_apis_accept_base_store_params(tmp_path: Path) -> None:
+    """Compaction and search must carry runtime base-store options like the read path."""
+    root = tmp_path
+    params: dict[str, dict[str, Any]] = {"file:///tmp/nonexistent-base": {}}
+
+    compact_path = root / "compact.lance"
+    for i in range(3):
+        lance.write_dataset(
+            pa.table({"id": [i * 3, i * 3 + 1, i * 3 + 2]}),
+            str(compact_path),
+            mode="append",
+        )
+    lr.compact_files(str(compact_path), base_store_params=params, num_workers=2)
+    assert _ids(compact_path) == list(range(9))
+
+    search_path = root / "search.lance"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": [1, 2, 3],
+                "v": pa.array(
+                    [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+        str(search_path),
+    )
+    result = cast(
+        pa.Table,
+        lr.vector_search(
+            str(search_path),
+            nearest={"column": "v", "q": [1.0, 0.0], "k": 2},
+            base_store_params=params,
+        ),
+    )
+    assert result.num_rows == 2
+
+    dataset = lance.dataset(str(search_path))
+    with pytest.raises(ValueError, match="only supported in URI mode") as exc:
+        lr.vector_search(
+            dataset,
+            nearest={"column": "v", "q": [1.0, 0.0], "k": 2},
+            base_store_params=params,
+        )
+    assert str(search_path) not in str(exc.value)
+
+
+def test_add_columns_from_reads_external_base_store_params(tmp_path: Path) -> None:
+    """Mutation workers inherit the external base store registered on the driver."""
+    root = tmp_path
+    external_base = root / "external_base"
+    external_base.mkdir()
+    payload = b"external-bytes"
+    blob_path = external_base / "blob.bin"
+    blob_path.write_bytes(payload)
+    schema = pa.schema([pa.field("id", pa.int64()), blob_field("blob")])
+    table = pa.table(
+        {
+            "id": [1, 2, 3],
+            "blob": blob_array(
+                [
+                    b"inline",
+                    Blob.from_uri(blob_path.as_uri(), position=0, size=len(payload)),
+                    None,
+                ]
+            ),
+        },
+        schema=schema,
+    )
+    params: dict[str, dict[str, Any]] = {external_base.as_uri(): {}}
+    initial_bases = [
+        DatasetBasePath(
+            external_base.as_uri(), name="external", is_dataset_root=False, id=1
+        )
+    ]
+    path = root / "blob.lance"
+    lance.write_dataset(
+        table,
+        path,
+        data_storage_version="2.2",
+        base_store_params=params,
+        initial_bases=initial_bases,
+    )
+
+    lr.add_columns_from(
+        str(path),
+        transform=lambda batch: {
+            "size": [len(x) if x is not None else None for x in batch["blob"]]
+        },
+        read_columns=["blob"],
+        base_store_params=params,
+    )
+
+    result = lance.LanceDataset(str(path), base_store_params=params).to_table()
+    assert _column_ids(result) == [1, 2, 3]
+    assert result["size"].to_pylist() == [6, len(payload), None]
+
+
+def test_lazy_read_keeps_driver_location_and_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "history"
+    _ten_rows(path)
+    monkeypatch.chdir(tmp_path)
+    planned = lr.read_lance(
+        "history", dataset_options={"default_scan_options": {"filter": "id < 3"}}
+    )
+    lance.dataset(path).delete("id = 1")
+    assert sorted(planned.to_pandas()["id"].tolist()) == [0, 1, 2]
+
+
+def test_index_commit_preserves_concurrent_same_name_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lance_ray import index
+
+    path = tmp_path / "idx"
+    _ten_rows(path)
+    ds = lance.dataset(path)
+    run = index._map_async_with_pool
+
+    def race(**kwargs: Any) -> Any:
+        results = run(**kwargs)
+        lance.dataset(path).create_scalar_index("id", index_type="BITMAP", name="idx")
+        return results
+
+    monkeypatch.setattr(index, "_map_async_with_pool", race)
+    with pytest.raises(CommitConflictError):
+        lr.create_scalar_index(
+            ds,
+            column="id",
+            index_type="BTREE",
+            name="idx",
+            replace=False,
+            num_workers=2,
+        )
+    latest = lance.dataset(path)
+    assert latest.version == ds.version + 1
+    assert latest.describe_indices()[0].index_type.lower() == "bitmap"
+
+
+def test_search_and_index_on_checked_out_branch(tmp_path: Path) -> None:
+    path = tmp_path / "vectors"
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "v": pa.array([[1.0, 0.0], [0.0, 1.0]], type=pa.list_(pa.float32(), 2)),
+        }
+    )
+    main = lance.write_dataset(data, path)
+    branch = main.create_branch("dev")
+    lance.write_dataset(
+        data.set_column(0, "id", pa.array([3, 4])), branch.uri, mode="append"
+    )
+    selected = main.checkout_version(("dev", None))
+    planned_version = selected.version
+
+    rows = cast(
+        pa.Table,
+        lr.vector_search(
+            selected, nearest={"column": "v", "q": [1.0, 0.0], "k": 4}, num_workers=2
+        ),
+    )
+    assert _column_ids(rows) == [1, 2, 3, 4]
+    updated = lr.create_scalar_index(
+        selected, column="id", index_type="BTREE", num_workers=2
+    )
+    assert (
+        updated.version == planned_version + 1 and selected.version == planned_version
+    )
+    assert [idx.name for idx in updated.describe_indices()] == ["id_idx"]
+    assert not lance.dataset(path).describe_indices()
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+def test_managed_branch_shares_snapshot_with_worker(
+    tmp_path: Path, reconnect: bool
+) -> None:
+    import lance_namespace as ln
+
+    props = {
+        "root": str(tmp_path),
+        "manifest_enabled": "true",
+        "table_version_tracking_enabled": "true",
+    }
+    ns = ln.connect("dir", props)
+    tid = ["items"]
+    data = pa.table(
+        {"id": [1, 2, 3], "label": pa.array(["a", "b", "c"]).dictionary_encode()}
+    )
+    root = lance.write_dataset(data, namespace_client=ns, table_id=tid)
+    branch = root.create_branch("feature/nested")
+    branch.delete("id = 1")
+    root.delete("id = 3")
+    assert root.version == branch.version
+    selected = root.checkout_version(("feature/nested", branch.version))
+    if reconnect:
+        anchor = DatasetAnchor.from_dataset(selected, "dir", props, tid)
+    else:
+        anchor = DatasetAnchor.from_dataset(selected)
+    worker = open_anchor(share_anchor(anchor))
+    assert worker.to_table().to_pylist() == [
+        {"id": 2, "label": "b"},
+        {"id": 3, "label": "c"},
+    ]
+
+
+def test_search_keeps_snapshot_when_caller_mutates_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lance_ray import search
+
+    vector = pa.array([[1.0, 0.0], [0.0, 1.0]], type=pa.list_(pa.float32(), 2))
+    dataset = lance.write_dataset(
+        pa.table({"id": [1, 2], "vector": vector}), tmp_path / "vectors"
+    )
+    plan = search._plan_vector_search
+
+    def plan_then_delete(**kwargs: Any) -> Any:
+        plans = plan(**kwargs)
+        dataset.delete("id = 1")
+        return plans
+
+    monkeypatch.setattr(search, "_plan_vector_search", plan_then_delete)
+    rows = cast(
+        pa.Table,
+        lr.vector_search(
+            dataset, nearest={"column": "vector", "q": [1.0, 0.0], "k": 2}
+        ),
+    )
+    assert _column_ids(rows) == [1, 2]
+    assert _column_ids(dataset.to_table()) == [2]
+
+
+def test_index_storage_override_reaches_publication(tmp_path: Path) -> None:
+    path = tmp_path / "index"
+    _ten_rows(path)
+    source = lance.dataset(path)
+    options = {"region": "eu-west-1"}
+    updated = lr.create_scalar_index(
+        source, column="id", index_type="BTREE", storage_options=options, num_workers=2
+    )
+    assert updated.initial_storage_options is not None
+    assert updated.initial_storage_options["region"] == options["region"]
+    assert source.version == 1 and updated.version == 2
+
+
+def test_invalid_worker_namespace_preserves_index(tmp_path: Path) -> None:
+    from lance.dataset import IndexConfig
+
+    path = tmp_path / "invalid_namespace"
+    _ten_rows(path)
+    dataset = lance.dataset(path)
+    dataset.create_scalar_index("id", "BTREE", name="idx")
+    with pytest.raises(ValueError, match="namespace-backed"):
+        lr.create_scalar_index(
+            dataset,
+            column="id",
+            index_type=IndexConfig("FM", {}),
+            name="idx",
+            replace=True,
+            namespace_impl="dir",
+            table_id=["other"],
+        )
+    latest = lance.dataset(path)
+    assert latest.version == dataset.version
+    assert [idx.name for idx in latest.describe_indices()] == ["idx"]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow's JSON type")
+def test_custom_index_replaces_only_planned_segments(tmp_path: Path) -> None:
+    from lance.dataset import IndexConfig
+
+    path = tmp_path / "plugin"
+    data = pa.table(
+        {"j": pa.array(['{"x":1}', '{"x":2}', '{"x":3}', '{"x":4}'], type=pa.json_())}
+    )
+    source = lance.write_dataset(data, path, max_rows_per_file=2)
+    config = IndexConfig("json", {"target_index_type": "btree", "path": "x"})
+    first = lr.create_scalar_index(
+        source, column="j", index_type=config, name="idx", num_workers=2
+    )
+    original = {
+        tuple(seg.fragment_ids): seg.uuid
+        for seg in first.describe_indices()[0].segments
+    }
+    updated = lr.create_scalar_index(
+        first, column="j", index_type=config, name="idx", fragment_ids=[0]
+    )
+    current = {
+        tuple(seg.fragment_ids): seg.uuid
+        for seg in updated.describe_indices()[0].segments
+    }
+    assert updated.version == first.version + 1
+    assert current[(0,)] != original[(0,)] and current[(1,)] == original[(1,)]
+    assert updated.count_rows("json_get_int(j, 'x') = 4") == 1
+    with pytest.raises(RuntimeError, match="No scalar index plugin found"):
+        lr.create_scalar_index(
+            updated, column="j", index_type=IndexConfig("SCALAR", {}), name="idx"
+        )
+    assert lance.dataset(path).version == updated.version
