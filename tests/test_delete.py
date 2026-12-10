@@ -11,7 +11,24 @@ import lance_ray as lr
 import pyarrow as pa
 import pytest
 from lance import blob_array, blob_field
+from lance_ray.delete import _partition_fragments
 from ray.util.multiprocessing import Pool
+
+
+@pytest.mark.parametrize(
+    ("workloads", "workers", "expected"),
+    [
+        ([(0, 10), (1, 10), (2, 10), (3, 10)], 2, [[0, 2], [1, 3]]),
+        ([(0, 100), (1, 1), (2, 1), (3, 1), (4, 1)], 2, [[0], [1, 2, 3, 4]]),
+        ([(0, None), (1, 5), (2, 5)], 2, [[1, 0], [2]]),
+        ([(5, 3), (1, 3), (3, 3)], 2, [[1, 5], [3]]),
+        ([(0, 7)], 3, [[0]]),
+    ],
+)
+def test_delete_partitions_fragments_by_workload(
+    workloads: list[tuple[int, Any]], workers: int, expected: list[list[int]]
+) -> None:
+    assert _partition_fragments(workloads, workers) == expected
 
 
 @pytest.mark.parametrize(

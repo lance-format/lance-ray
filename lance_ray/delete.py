@@ -22,6 +22,26 @@ def _absolute_uri(uri: str) -> str:
     return os.path.abspath(path)
 
 
+def _partition_fragments(
+    workloads: list[tuple[int, Optional[int]]], workers: int
+) -> list[list[int]]:
+    """Spread fragments over ``workers`` batches by their physical row count.
+
+    Largest fragments go to the lightest batch first, ties break by fragment id,
+    so the driver's partition is deterministic. A fragment whose physical row
+    count is unknown counts as one row.
+    """
+    batches: list[list[int]] = [[] for _ in range(workers)]
+    loads = [0] * workers
+    for fragment_id, physical_rows in sorted(
+        workloads, key=lambda item: (-(item[1] or 1), item[0])
+    ):
+        index = min(range(workers), key=lambda i: (loads[i], i))
+        batches[index].append(fragment_id)
+        loads[index] += physical_rows or 1
+    return [batch for batch in batches if batch]
+
+
 def _delete_fragments(
     dataset: lance.LanceDataset,
     fragment_ids: list[int],
@@ -95,17 +115,20 @@ def delete(
             raise RuntimeError("Table location changed during distributed delete")
         return _delete_fragments(snapshot, fragment_ids, predicate)
 
-    ids = [fragment.fragment_id for fragment in dataset.get_fragments()]
+    fragments = dataset.get_fragments()
+    workloads: list[tuple[int, Optional[int]]] = [
+        (fragment.fragment_id, fragment.physical_rows) for fragment in fragments
+    ]
     updated: list[FragmentMetadata] = []
     removed: list[int] = []
     deleted = 0
-    if ids:
-        workers = min(num_workers, len(ids))
+    if workloads:
+        workers = min(num_workers, len(workloads))
         with get_or_create_pool(
             processes=workers, ray_remote_args=ray_remote_args
         ) as pool:
             for changes, drops, count in pool.map(
-                run, [ids[i::workers] for i in range(workers)]
+                run, _partition_fragments(workloads, workers)
             ):
                 updated.extend(changes)
                 removed.extend(drops)
