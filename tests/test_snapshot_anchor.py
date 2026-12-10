@@ -91,6 +91,64 @@ def test_materialized_fragments_reject_replacement(tmp_path: Path) -> None:
     assert lance.dataset(path).version == 1 and _ids(path) == [3]
 
 
+def test_materialized_fragments_require_the_planned_base_locations(
+    tmp_path: Path,
+) -> None:
+    from lance_ray.datasink import LanceFragmentCommitter
+    from lance_ray.fragment import LanceFragmentWriter
+
+    path = tmp_path / "items"
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    bases = [
+        DatasetBasePath(id=i, name=p.name, path=p.as_uri())
+        for i, p in enumerate((a, b), start=1)
+    ]
+    staged = LanceFragmentWriter(str(path), initial_bases=bases, target_bases=["a"])(
+        pa.table({"id": [11]})
+    )
+    wrong = LanceFragmentCommitter(
+        str(path),
+        initial_bases=[
+            DatasetBasePath(id=1, name="a", path=b.as_uri()),
+            DatasetBasePath(id=2, name="b", path=a.as_uri()),
+        ],
+    )
+    wrong.on_write_start()
+    with pytest.raises(ValueError, match="different destination snapshot"):
+        wrong.write([staged], None)
+    with pytest.raises(ValueError, match="was not found"):
+        lance.dataset(path)
+
+    sink = LanceFragmentCommitter(str(path), initial_bases=list(reversed(bases)))
+    sink.on_write_start()
+    sink.on_write_complete([sink.write([staged], None)])
+    assert lance.dataset(path).version == 1 and _ids(path) == [11]
+
+
+def test_fragment_target_distinguishes_storage_endpoints() -> None:
+    from lance_ray.utils import fragment_target_id
+
+    uri = "s3://bucket/table"
+    base = "s3://other/data"
+
+    def target(endpoint: str, base_endpoint: str, token: str) -> bytes:
+        return fragment_target_id(
+            uri,
+            None,
+            "create",
+            None,
+            {"aws_endpoint": endpoint, "aws_session_token": token},
+            {base: {"aws_endpoint": base_endpoint, "aws_session_token": token}},
+        )
+
+    planned = target("https://a", "https://b", "old")
+    assert planned == target("https://a", "https://b", "new")
+    assert planned != target("https://other", "https://b", "old")
+    assert planned != target("https://a", "https://other", "old")
+
+
 def test_streaming_append_plans_next_batch_from_its_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

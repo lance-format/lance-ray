@@ -487,6 +487,11 @@ class LanceFragmentWriter:
             except TableNotFoundError:
                 pass
             else:
+                if info.storage_options:
+                    storage_options = {
+                        **(storage_options or {}),
+                        **info.storage_options,
+                    }
                 namespace_kwargs["namespace_client_managed_versioning"] = (
                     info.managed_versioning is True
                 )
@@ -512,7 +517,15 @@ class LanceFragmentWriter:
             raise ValueError(
                 "Cannot create fragments for an existing dataset in create mode"
             )
-        self._target_id = fragment_target_id(self.uri, self._anchor, self._mode)
+        self.initial_bases = normalize_initial_bases(initial_bases)
+        self._target_id = fragment_target_id(
+            self.uri,
+            self._anchor,
+            self._mode,
+            self.initial_bases,
+            storage_options,
+            base_store_params,
+        )
         self.schema = schema
         self.transform = transform if transform is not None else lambda x: x
 
@@ -523,7 +536,6 @@ class LanceFragmentWriter:
         self.enable_stable_row_ids = enable_stable_row_ids
         self.storage_options = storage_options
         self.base_store_params = base_store_params
-        self.initial_bases = normalize_initial_bases(initial_bases)
         self.target_bases = target_bases
         self.target_all_bases = target_all_bases
         self.external_blob_mode = external_blob_mode

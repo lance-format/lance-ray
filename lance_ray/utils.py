@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 from collections.abc import Iterable, Sequence
@@ -565,18 +566,73 @@ def share_anchor(anchor: DatasetAnchor) -> Any:
     return ray.put(anchor)
 
 
-def fragment_target_id(uri: str, anchor: Optional[DatasetAnchor], mode: str) -> bytes:
-    """Identify the destination a standalone fragment producer used."""
-    key: tuple[str, ...] = (
+def _store_location_options(options: Optional[dict[str, Any]]) -> dict[str, Any]:
+    # Only physical addressing belongs in a receipt. Credentials can rotate
+    # between fragment staging and commit.
+    selectors = {
+        "account_name",
+        "azure_storage_account_name",
+        "aws_profile",
+        "region",
+        "default_region",
+        "aws_region",
+        "aws_default_region",
+        "use_emulator",
+        "azure_storage_use_emulator",
+        "use_opendal",
+        "goosefs_master_addr",
+        "goosefs_root",
+        "revision",
+        "hf_revision",
+        "endpoint",
+        "endpoint_url",
+        "aws_endpoint",
+        "aws_endpoint_url",
+        "azure_endpoint",
+        "azure_storage_endpoint",
+        "azure_use_fabric_endpoint",
+        "use_fabric_endpoint",
+        "oss_endpoint",
+        "cos_endpoint",
+        "tos_endpoint",
+    }
+    return {
+        key: value for key, value in (options or {}).items() if key.lower() in selectors
+    }
+
+
+def fragment_target_id(
+    uri: str,
+    anchor: Optional[DatasetAnchor],
+    mode: str,
+    initial_bases: Optional[list[dict[str, Any]]],
+    storage_options: Optional[dict[str, Any]],
+    base_store_params: Optional[dict[str, dict[str, Any]]],
+) -> bytes:
+    """Identify the physical destination and field-ID plan used for staging."""
+    routes = {
+        path: route
+        for path, options in (base_store_params or {}).items()
+        if (route := _store_location_options(options))
+    }
+    # Lance records numeric base IDs in data files. Names only select a base
+    # while staging. Once the table exists, its manifest contains the mapping.
+    key = (
         _normalize_location(_absolute_uri(uri)),
         mode if anchor else "create",
+        (anchor.version, anchor.manifest_digest.hex()) if anchor else None,
+        sorted(
+            (
+                base["id"],
+                _normalize_location(_absolute_uri(base["path"])),
+                base["is_dataset_root"],
+            )
+            for base in initial_bases or []
+        ),
+        _store_location_options(storage_options),
+        routes,
     )
-    if anchor is not None:
-        key += (
-            str(anchor.version),
-            anchor.manifest_digest.hex(),
-        )
-    return sha256("\0".join(key).encode()).digest()
+    return sha256(json.dumps(key, sort_keys=True).encode()).digest()
 
 
 def open_anchor(anchor_or_ref: Any) -> "lance.LanceDataset":

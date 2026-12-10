@@ -659,7 +659,14 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
     ) -> WriteReturn:
         """Passthrough the fragments to commit phase"""
         v: WriteReturn = []
-        expected = fragment_target_id(self.dataset_uri, self._anchor, self.mode)
+        expected = fragment_target_id(
+            self.dataset_uri,
+            self._anchor,
+            self.mode,
+            self.initial_bases,
+            self.storage_options,
+            self.base_store_params,
+        )
         trailer_size = len(_TARGET_TRAILER) + len(expected)
         for block in blocks:
             # If block is empty, skip to get "fragment" and "schema" filed
@@ -679,7 +686,8 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
                     and trailer != _TARGET_TRAILER + expected
                 ):
                     raise ValueError(
-                        "Fragments were staged for a different destination snapshot or write mode"
+                        "Fragments were staged for a different destination snapshot, "
+                        "storage location, or write mode"
                     )
                 v.append((fragment, schema))
         return v
