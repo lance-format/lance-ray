@@ -132,13 +132,14 @@ def test_fragment_target_distinguishes_storage_endpoints() -> None:
 
     uri = "s3://bucket/table"
     base = "s3://other/data"
+    bases = [{"id": 1, "path": base, "is_dataset_root": False}]
 
     def target(endpoint: str, base_endpoint: str, token: str) -> bytes:
         return fragment_target_id(
             uri,
             None,
             "create",
-            None,
+            bases,
             {"aws_endpoint": endpoint, "aws_session_token": token},
             {base: {"aws_endpoint": base_endpoint, "aws_session_token": token}},
         )
@@ -147,6 +148,65 @@ def test_fragment_target_distinguishes_storage_endpoints() -> None:
     assert planned == target("https://a", "https://b", "new")
     assert planned != target("https://other", "https://b", "old")
     assert planned != target("https://a", "https://other", "old")
+    scoped = {"aws_endpoint": "https://a", "base_1.aws_endpoint": "https://b"}
+    assert planned == fragment_target_id(uri, None, "create", bases, scoped, None)
+    assert planned != fragment_target_id(uri, None, "create", bases, scoped, {base: {}})
+
+
+def test_writer_keeps_driver_base_and_storage_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lance_ray.datasink import LanceFragmentCommitter
+    from lance_ray.fragment import LanceFragmentWriter
+
+    path = str(tmp_path / "items")
+    (tmp_path / "ext").mkdir()
+    other = tmp_path / "worker"
+    other.mkdir()
+    monkeypatch.chdir(tmp_path)
+    bases = [DatasetBasePath(id=1, name="ext", path="ext")]
+    options = {"aws_endpoint": "https://planned"}
+    per_base = {"ext": {"aws_endpoint": "https://planned-base"}}
+    writer = LanceFragmentWriter(
+        path,
+        initial_bases=bases,
+        target_bases=["ext"],
+        storage_options=options,
+        base_store_params=per_base,
+    )
+    sink = LanceFragmentCommitter(
+        path, initial_bases=bases, storage_options=options, base_store_params=per_base
+    )
+    sink.on_write_start()
+    options["aws_endpoint"] = per_base["ext"]["aws_endpoint"] = "https://changed"
+    monkeypatch.chdir(other)
+    staged = writer(pa.table({"id": [22]}))
+    assert writer.storage_options == {"aws_endpoint": "https://planned"}
+    assert (
+        writer.base_store_params
+        == sink.base_store_params
+        == {str(tmp_path / "ext"): {"aws_endpoint": "https://planned-base"}}
+    )
+    sink.on_write_complete([sink.write([staged], None)])
+    assert _ids(Path(path)) == [22]
+
+
+def test_existing_relative_base_requires_driver_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "ext").mkdir()
+    ds = lance.write_dataset(
+        pa.table({"id": [4]}),
+        str(tmp_path / "items"),
+        initial_bases=[DatasetBasePath(id=1, name="ext", path="ext")],
+        target_bases=["ext"],
+    )
+    anchor = DatasetAnchor.from_dataset(ds)
+    assert anchor.open().to_table().to_pylist() == [{"id": 4}]
+    monkeypatch.chdir(tmp_path / "ext")
+    with pytest.raises(RuntimeError, match="different working directory"):
+        anchor.open()
 
 
 def test_streaming_append_plans_next_batch_from_its_commit(

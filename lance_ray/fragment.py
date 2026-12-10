@@ -6,6 +6,7 @@ import pickle
 import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import ExitStack
+from copy import deepcopy
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -38,6 +39,7 @@ from .pandas import pd_to_arrow
 from .utils import (
     DatasetAnchor,
     _absolute_uri,
+    copy_base_store_params,
     find_write_dataset,
     fragment_target_id,
     get_namespace_kwargs,
@@ -349,8 +351,8 @@ def _unsupported_write_fragments_option_error(option: str) -> RuntimeError:
 class LanceFragmentWriter:
     """Write a fragment to one of Lance fragment.
 
-    This Writer can be used in case to write large-than-memory data to lance,
-    in distributed fashion.
+    Construct the writer on the driver and pass the instance to ``map_batches``
+    so every worker stages fragments against the same destination snapshot.
 
     Parameters
     ----------
@@ -474,6 +476,12 @@ class LanceFragmentWriter:
         )
 
         self.uri = _absolute_uri(uri)
+        storage_options = deepcopy(storage_options)
+        base_store_params = copy_base_store_params(
+            base_store_params, creating_bases=bool(initial_bases)
+        )
+        namespace_properties = deepcopy(namespace_properties)
+        table_id = deepcopy(table_id)
         namespace_kwargs = get_namespace_kwargs(
             namespace_impl, namespace_properties, table_id
         )
@@ -525,6 +533,7 @@ class LanceFragmentWriter:
             self.initial_bases,
             storage_options,
             base_store_params,
+            target,
         )
         self.schema = schema
         self.transform = transform if transform is not None else lambda x: x
@@ -536,7 +545,7 @@ class LanceFragmentWriter:
         self.enable_stable_row_ids = enable_stable_row_ids
         self.storage_options = storage_options
         self.base_store_params = base_store_params
-        self.target_bases = target_bases
+        self.target_bases = deepcopy(target_bases)
         self.target_all_bases = target_all_bases
         self.external_blob_mode = external_blob_mode
         self.allow_external_blob_outside_bases = allow_external_blob_outside_bases

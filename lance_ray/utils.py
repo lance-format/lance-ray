@@ -1,7 +1,9 @@
 import json
 import os
+import re
 import sys
 from collections.abc import Iterable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache
 from hashlib import sha256
@@ -114,7 +116,9 @@ def normalize_initial_bases(
             next_auto_id += 1
         specs.append(
             {
-                "path": base["path"] if isinstance(base, dict) else base.path,
+                "path": _absolute_uri(
+                    base["path"] if isinstance(base, dict) else base.path
+                ),
                 "name": base.get("name") if isinstance(base, dict) else base.name,
                 "is_dataset_root": is_root,
                 "id": assigned_id,
@@ -131,6 +135,22 @@ def normalize_initial_bases(
         seen_ids.add(spec["id"])
 
     return specs
+
+
+def copy_base_store_params(
+    params: Optional[dict[str, dict[str, Any]]], *, creating_bases: bool
+) -> Optional[dict[str, dict[str, Any]]]:
+    if params is None:
+        return None
+    # Newly registered local bases get an absolute path. Lance looks up their
+    # store options by the exact string persisted in the manifest.
+    copied = {
+        (_absolute_uri(path) if creating_bases else path): deepcopy(options)
+        for path, options in params.items()
+    }
+    if len(copied) != len(params):
+        raise ValueError("Multiple base-store bindings resolve to the same local path")
+    return copied
 
 
 def materialize_initial_bases(
@@ -428,6 +448,7 @@ class DatasetAnchor:
     managed_branch: Optional[tuple[str, str]] = field(default=None, repr=False)
     manifest_digest: bytes = field(default=b"", repr=False)
     namespace_root: Optional[str] = field(default=None, repr=False)
+    relative_base_cwd: Optional[str] = field(default=None, repr=False)
 
     @classmethod
     def from_dataset(
@@ -438,8 +459,6 @@ class DatasetAnchor:
         table_id: Optional[list[str]] = None,
         **open_options: Any,
     ) -> "DatasetAnchor":
-        from copy import deepcopy
-
         reconnect = any(
             value is not None
             for value in (namespace_impl, namespace_properties, table_id)
@@ -503,6 +522,12 @@ class DatasetAnchor:
             if ds._namespace_client is not None
             else None,
             manifest_digest=manifest_digest(ds._ds.serialized_manifest()),
+            relative_base_cwd=os.getcwd()
+            if any(
+                not urlsplit(b.path).scheme and not os.path.isabs(b.path)
+                for b in ds.base_paths().values()
+            )
+            else None,
         )
         if raw_client and managed:
             # Native namespace clients cannot be pickled. Preserve storage-only
@@ -517,6 +542,10 @@ class DatasetAnchor:
         return anchor
 
     def _check_snapshot(self, ds: "lance.LanceDataset") -> None:
+        if self.relative_base_cwd is not None and os.getcwd() != self.relative_base_cwd:
+            raise RuntimeError(
+                "The planned snapshot has a relative base in a different working directory"
+            )
         if manifest_digest(ds._ds.serialized_manifest()) == self.manifest_digest:
             return
         raise RuntimeError(
@@ -608,13 +637,25 @@ def fragment_target_id(
     initial_bases: Optional[list[dict[str, Any]]],
     storage_options: Optional[dict[str, Any]],
     base_store_params: Optional[dict[str, dict[str, Any]]],
+    dataset: Optional["lance.LanceDataset"] = None,
 ) -> bytes:
     """Identify the physical destination and field-ID plan used for staging."""
-    routes = {
-        path: route
-        for path, options in (base_store_params or {}).items()
-        if (route := _store_location_options(options))
-    }
+    # Lance overlays base_<id>.<option> on shared options unless the caller
+    # supplied an exact base URI binding, even an empty binding.
+    scoped: dict[int, dict[str, Any]] = {}
+    shared: dict[str, Any] = {}
+    for name, value in (storage_options or {}).items():
+        scope = re.fullmatch(r"base_([0-9]+)\.(.+)", name)
+        if scope:
+            scoped.setdefault(int(scope[1]), {})[scope[2]] = value
+        else:
+            shared[name] = value
+    bases = (
+        [(b.id, b.path, b.is_dataset_root) for b in dataset.base_paths().values()]
+        if dataset is not None
+        else [(b["id"], b["path"], b["is_dataset_root"]) for b in initial_bases or []]
+    )
+    exact = base_store_params or {}
     # Lance records numeric base IDs in data files. Names only select a base
     # while staging. Once the table exists, its manifest contains the mapping.
     key = (
@@ -623,14 +664,16 @@ def fragment_target_id(
         (anchor.version, anchor.manifest_digest.hex()) if anchor else None,
         sorted(
             (
-                base["id"],
-                _normalize_location(_absolute_uri(base["path"])),
-                base["is_dataset_root"],
+                base_id,
+                _normalize_location(_absolute_uri(path)),
+                root,
+                _store_location_options(
+                    exact.get(path, {**shared, **scoped.get(base_id, {})})
+                ),
             )
-            for base in initial_bases or []
+            for base_id, path, root in bases
         ),
-        _store_location_options(storage_options),
-        routes,
+        _store_location_options(shared),
     )
     return sha256(json.dumps(key, sort_keys=True).encode()).digest()
 

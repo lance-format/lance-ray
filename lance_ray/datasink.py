@@ -1,5 +1,6 @@
 import pickle
 from collections.abc import Iterable, Iterator
+from copy import deepcopy
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -30,6 +31,7 @@ from .utils import (
     DatasetAnchor,
     _absolute_uri,
     _normalize_location,
+    copy_base_store_params,
     find_write_dataset,
     fragment_target_id,
     get_namespace_kwargs,
@@ -217,9 +219,9 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
         if initial_bases and mode != "create":
             raise ValueError("'initial_bases' can only be used with mode='create'")
 
-        merged_storage_options = dict()
-        if storage_options:
-            merged_storage_options.update(storage_options)
+        merged_storage_options = deepcopy(storage_options) if storage_options else {}
+        namespace_properties = deepcopy(namespace_properties)
+        table_id = deepcopy(table_id)
 
         # Store namespace_impl and namespace_properties for worker reconstruction
         self._namespace_impl = namespace_impl
@@ -271,9 +273,11 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
         self._anchor: Optional[DatasetAnchor] = None
         self._managed_versioning = False
         self.storage_options = merged_storage_options
-        self.base_store_params = base_store_params
+        self.base_store_params = copy_base_store_params(
+            base_store_params, creating_bases=bool(initial_bases)
+        )
         self.initial_bases = normalize_initial_bases(initial_bases)
-        self.target_bases = target_bases
+        self.target_bases = deepcopy(target_bases)
 
     @property
     def namespace_kwargs(self) -> dict[str, Any]:
@@ -645,6 +649,23 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
     fragments, the caller is responsible for supplying matching metadata.
     """
 
+    _existing_target_id: Optional[bytes] = None
+
+    def _set_snapshot(self, ds: "LanceDataset") -> None:
+        super()._set_snapshot(ds)
+        self._existing_target_id = self._fragment_target_id(ds)
+
+    def _fragment_target_id(self, ds: Optional["LanceDataset"] = None) -> bytes:
+        return fragment_target_id(
+            self.dataset_uri,
+            self._anchor,
+            self.mode,
+            self.initial_bases,
+            self.storage_options,
+            self.base_store_params,
+            ds,
+        )
+
     @property
     def num_rows_per_write(self) -> int:
         return 1
@@ -659,14 +680,7 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
     ) -> WriteReturn:
         """Passthrough the fragments to commit phase"""
         v: WriteReturn = []
-        expected = fragment_target_id(
-            self.dataset_uri,
-            self._anchor,
-            self.mode,
-            self.initial_bases,
-            self.storage_options,
-            self.base_store_params,
-        )
+        expected = self._existing_target_id or self._fragment_target_id()
         trailer_size = len(_TARGET_TRAILER) + len(expected)
         for block in blocks:
             # If block is empty, skip to get "fragment" and "schema" filed
