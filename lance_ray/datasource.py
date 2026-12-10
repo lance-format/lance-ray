@@ -290,6 +290,43 @@ def _read_fragments_with_retry(
     )
 
 
+def _is_blob_field(f: pa.Field[Any]) -> Optional[str]:
+    """Detect Lance blob columns.
+
+    Returns:
+        "v2" for blob v2 extension columns,
+        "legacy" for legacy metadata-based blob columns,
+        or None if the field is not a blob.
+    """
+    field_type = f.type
+
+    # Blob v2: extension type `lance.blob.v2`
+    if isinstance(field_type, pa.ExtensionType):
+        ext_name = getattr(field_type, "extension_name", None)
+        if ext_name == "lance.blob.v2":
+            return "v2"
+
+    # Legacy: LargeBinary with field metadata {"lance-encoding:blob": "true"}
+    try:
+        is_large_bin = field_type == pa.large_binary()
+    except Exception:
+        is_large_bin = False
+    if not is_large_bin:
+        return None
+
+    meta = f.metadata
+    if meta is None:
+        return None
+
+    # pyarrow may store metadata keys/values as str
+    if (meta.get("lance-encoding:blob") == "true") or (  # type: ignore[call-overload]
+        meta.get(b"lance-encoding:blob") == b"true"
+    ):
+        return "legacy"
+
+    return None
+
+
 def _read_fragments(
     fragment_ids: list[int],
     lance_ds: lance.LanceDataset,
@@ -298,12 +335,9 @@ def _read_fragments(
 ) -> Iterator[pa.Table]:
     """Read Lance fragments in batches.
 
-    This enhanced reader detects Lance blob-encoded columns and reconstructs
-    raw bytes using the :meth:`LanceDataset.take_blobs` API, returning
-    :class:`pyarrow.LargeBinaryArray` columns instead of the default
-    struct-based descriptors.
-
-    Row ordering is preserved by using per-batch row IDs.
+    Lance blob columns are returned as raw bytes by ``blob_handling="all_binary"``
+    rather than struct-based descriptors. That keeps the scan's own row ordering,
+    so no ``take_blobs`` pass and no temporary row-ID column are needed.
 
     NOTE: Use fragment ids, instead of fragments as parameter, because pickling
     :class:`lance.LanceFragment` is expensive.
@@ -314,82 +348,8 @@ def _read_fragments(
     # Copy scanner options so we can safely mutate
     scan_opts: dict[str, Any] = dict(scanner_options)
     scan_opts["fragments"] = fragments
-
-    # Detect blob columns from the dataset schema and requested projection
-    ds_schema: pa.Schema = lance_ds.schema
-    requested_columns = scan_opts.get("columns")
-    # Map column name -> blob kind ("legacy" or "v2")
-    blob_columns: dict[str, str] = {}
-
-    def _is_blob_field(f: pa.Field[Any]) -> Optional[str]:
-        """Detect Lance blob columns.
-
-        Returns:
-            "v2" for blob v2 extension columns,
-            "legacy" for legacy metadata-based blob columns,
-            or None if the field is not a blob.
-        """
-        field_type = f.type
-
-        # Blob v2: extension type `lance.blob.v2`
-        if isinstance(field_type, pa.ExtensionType):
-            ext_name = getattr(field_type, "extension_name", None)
-            if ext_name == "lance.blob.v2":
-                return "v2"
-
-        # Legacy: LargeBinary with field metadata {"lance-encoding:blob": "true"}
-        try:
-            is_large_bin = field_type == pa.large_binary()
-        except Exception:
-            is_large_bin = False
-        if not is_large_bin:
-            return None
-
-        meta = f.metadata
-        if meta is None:
-            return None
-
-        # pyarrow may store metadata keys/values as str
-        if (meta.get("lance-encoding:blob") == "true") or (  # type: ignore[call-overload]
-            meta.get(b"lance-encoding:blob") == b"true"
-        ):
-            return "legacy"
-
-        return None
-
-    # Build list of blob columns to reconstruct, honoring column projection
-    ds_field_names = ds_schema.names
-    for idx, name in enumerate(ds_field_names):
-        field = ds_schema.field(idx)
-        kind = _is_blob_field(field)
-        if kind is None:
-            continue
-        if requested_columns is None:
-            blob_columns[name] = kind
-        elif isinstance(requested_columns, list):
-            if name in requested_columns:
-                blob_columns[name] = kind
-        elif isinstance(requested_columns, dict) and name in requested_columns:
-            # If columns are SQL expressions, only reconstruct if explicitly requested
-            blob_columns[name] = kind
-
-    row_id_column = "_rowid"
-    drop_row_id = False
-    if blob_columns:
-        if isinstance(requested_columns, dict) and "_rowid" in requested_columns:
-            # A SQL projection can name any expression "_rowid". Fetch blobs
-            # with the actual row ID and keep the caller's expression intact.
-            while (
-                row_id_column in requested_columns or row_id_column in ds_schema.names
-            ):
-                row_id_column = "_" + row_id_column
-            scan_opts["columns"] = {**requested_columns, row_id_column: "_rowid"}
-            drop_row_id = True
-        elif not scan_opts.get("with_row_id") and (
-            requested_columns is None or "_rowid" not in requested_columns
-        ):
-            scan_opts["with_row_id"] = True
-            drop_row_id = True
+    if any(_is_blob_field(field) for field in lance_ds.schema):
+        scan_opts.setdefault("blob_handling", "all_binary")
 
     if with_metadata:
         scan_opts["with_row_address"] = True
@@ -397,170 +357,22 @@ def _read_fragments(
     scanner = lance_ds.scanner(**scan_opts)
 
     for batch in scanner.to_reader():
-        # Fast path: no blob columns requested in this scan
-        if not blob_columns:
-            table = pa.Table.from_batches([batch])
-
-            if with_metadata and "_rowaddr" in table.column_names:
-                rowaddr_col = table.column("_rowaddr")
-                # pyarrow-stubs has no overload for shifting an array by a
-                # plain Python int, and types the result as a scalar.
-                fragid_values = cast(
-                    "pa.ChunkedArray[Any]",
-                    pc.cast(pc.shift_right(rowaddr_col, 32), pa.uint64()),
-                )
-                table = table.append_column("_fragid", fragid_values)
-
-            if not with_metadata:
-                for col in ("_rowaddr", "_fragid"):
-                    if col in table.column_names:
-                        table = table.drop_columns([col])
-
-            yield table
-            continue
-
-        # Build a table so we can manipulate columns easily
         table = pa.Table.from_batches([batch])
 
-        # Extract row IDs used to reconstruct bytes in the same order
-        if row_id_column not in table.column_names:
-            # Safety: if row ids are missing for any reason, fall back to original
-            yield table
-            continue
-        # ``_rowid`` is a non-nullable uint64 column, so every value is an int.
-        row_ids = cast("list[int]", table.column(row_id_column).to_pylist())
-
-        # For each blob column, reconstruct a LargeBinary array
-        for col, kind in blob_columns.items():
-            if col not in table.column_names:
-                # Column not projected in this batch
-                continue
-
-            # The scanned representation may be a struct descriptor or extension-backed
-            # array. We rely on the scan output to decide whether a given row is null,
-            # but we must be careful about how ``take_blobs`` aligns its results:
-            #
-            # - Legacy blob columns often return one handle per requested row ID
-            #   (including null rows).
-            # - Blob v2 currently *skips* null rows, returning fewer handles.
-            desc_py = table.column(col).to_pylist()
-
-            # Fetch BlobFile handles in batch order
-            blob_files = lance_ds.take_blobs(col, ids=row_ids)
-
-            values: list[Optional[bytes]] = []
-
-            if len(blob_files) == len(desc_py):
-                # 1:1 alignment with requested rows (legacy behavior).
-                for desc, blob_file in zip(desc_py, blob_files, strict=False):
-                    if desc is None:
-                        values.append(None)
-                        continue
-
-                    if kind == "legacy" and isinstance(desc, dict):
-                        pos = desc.get("position")
-                        size = desc.get("size")
-                        if pos == 1 and size == 0:
-                            values.append(None)
-                            continue
-
-                    if kind == "v2" and isinstance(desc, dict):
-                        v2_pos = desc.get("position")
-                        v2_size = desc.get("size")
-                        v2_blob_id = desc.get("blob_id")
-                        v2_uri = desc.get("blob_uri")
-                        if (
-                            v2_pos == 0
-                            and v2_size == 0
-                            and v2_blob_id == 0
-                            and (v2_uri == "" or v2_uri is None)
-                        ):
-                            values.append(None)
-                            continue
-
-                    if kind != "legacy":
-                        if isinstance(desc, bytes | bytearray | memoryview):
-                            values.append(bytes(desc))
-                            continue
-                        if isinstance(desc, dict) and "bytes" in desc:
-                            values.append(bytes(desc["bytes"]))
-                            continue
-
-                    if blob_file is None:
-                        raise RuntimeError(
-                            "LanceDataset.take_blobs returned no blob for the "
-                            f"non-null row {len(values)} of column {col!r}"
-                        )
-                    with blob_file as bf:
-                        values.append(bf.read())
-            else:
-                # Sparse alignment (blob v2 behavior): consume a handle only for
-                # non-null rows.
-                blob_iter = iter(blob_files)
-                for desc in desc_py:
-                    if desc is None:
-                        values.append(None)
-                        continue
-
-                    if kind == "legacy" and isinstance(desc, dict):
-                        pos = desc.get("position")
-                        size = desc.get("size")
-                        if pos == 1 and size == 0:
-                            values.append(None)
-                            continue
-
-                    if kind == "v2" and isinstance(desc, dict):
-                        v2_pos = desc.get("position")
-                        v2_size = desc.get("size")
-                        v2_blob_id = desc.get("blob_id")
-                        v2_uri = desc.get("blob_uri")
-                        if (
-                            v2_pos == 0
-                            and v2_size == 0
-                            and v2_blob_id == 0
-                            and (v2_uri == "" or v2_uri is None)
-                        ):
-                            values.append(None)
-                            continue
-
-                    if kind != "legacy":
-                        if isinstance(desc, bytes | bytearray | memoryview):
-                            values.append(bytes(desc))
-                            continue
-                        if isinstance(desc, dict) and "bytes" in desc:
-                            values.append(bytes(desc["bytes"]))
-                            continue
-
-                    try:
-                        blob_file = next(blob_iter)
-                    except StopIteration as exc:  # pragma: no cover
-                        raise RuntimeError(
-                            "LanceDataset.take_blobs returned fewer blobs than expected"
-                        ) from exc
-                    if blob_file is None:
-                        raise RuntimeError(
-                            "LanceDataset.take_blobs returned no blob for the "
-                            f"non-null row {len(values)} of column {col!r}"
-                        )
-                    with blob_file as bf:
-                        values.append(bf.read())
-
-            # Construct LargeBinary array for Ray, preserving legacy metadata only
-            # for metadata-based blob columns. Blob v2 extension columns are exposed
-            # as plain LargeBinary bytes.
-            new_arr = pa.array(values, type=pa.large_binary())
-            ds_field_index = ds_schema.get_field_index(col)
-            ds_field = ds_schema.field(ds_field_index)
-            nullable = ds_field.nullable
-            metadata = ds_field.metadata if kind == "legacy" else None
-            new_field = pa.field(
-                col, pa.large_binary(), nullable=nullable, metadata=metadata
-            )
-            table = table.set_column(
-                table.schema.get_field_index(col),
-                new_field,
-                pa.chunked_array([new_arr]),
-            )
+        # ``all_binary`` exposes blob v2 bytes as LargeBinary carrying
+        # extension metadata. Ray should see a plain LargeBinary field; the
+        # legacy blob marker is part of the dataset schema and stays.
+        for index, field in enumerate(table.schema):
+            if (
+                field.type == pa.large_binary()
+                and field.metadata
+                and b"ARROW:extension:metadata" in field.metadata
+            ):
+                table = table.set_column(
+                    index,
+                    pa.field(field.name, pa.large_binary(), nullable=field.nullable),
+                    table.column(index),
+                )
 
         if with_metadata and "_rowaddr" in table.column_names:
             rowaddr_col = table.column("_rowaddr")
@@ -571,9 +383,6 @@ def _read_fragments(
                 pc.cast(pc.shift_right(rowaddr_col, 32), pa.uint64()),
             )
             table = table.append_column("_fragid", fragid_values)
-
-        if drop_row_id:
-            table = table.drop_columns([row_id_column])
 
         if not with_metadata:
             for col in ("_rowaddr", "_fragid"):
