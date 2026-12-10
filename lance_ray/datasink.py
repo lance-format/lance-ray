@@ -647,6 +647,8 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
     Results from LanceFragmentWriter carry their planned destination and write
     mode inside the serialized fragment. For externally generated or legacy
     fragments, the caller is responsible for supplying matching metadata.
+    Use matching explicit store configurations for both stages. Every node
+    must resolve shared profiles, credential files and mounts to the same storage.
     """
 
     _existing_target_id: Optional[bytes] = None

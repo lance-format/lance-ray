@@ -1,5 +1,6 @@
 """Regression tests for one driver-resolved dataset snapshot per distributed job."""
 
+import json
 from pathlib import Path
 from typing import Any, cast
 
@@ -151,6 +152,34 @@ def test_fragment_target_distinguishes_storage_endpoints() -> None:
     scoped = {"aws_endpoint": "https://a", "base_1.aws_endpoint": "https://b"}
     assert planned == fragment_target_id(uri, None, "create", bases, scoped, None)
     assert planned != fragment_target_id(uri, None, "create", bases, scoped, {base: {}})
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "google_base_url",
+        "base_url",
+        "provider_location",
+        "google_service_account_key",
+        "service_account_key",
+    ],
+)
+def test_fragment_target_binds_explicit_store_configuration(option: str) -> None:
+    from lance_ray.utils import fragment_target_id
+
+    uri = "gs://bucket/items"
+
+    def target(url: str, signing_key: str) -> bytes:
+        options = {option: url, "google_storage_token": signing_key}
+        if option.endswith("service_account_key"):
+            options = {
+                option: json.dumps({"private_key": signing_key, "gcs_base_url": url})
+            }
+        return fragment_target_id(uri, None, "create", None, options, None)
+
+    planned = target("https://a", "old")
+    assert planned == target("https://a", "new")
+    assert planned != target("https://b", "old")
 
 
 def test_writer_keeps_driver_base_and_storage_options(

@@ -595,39 +595,46 @@ def share_anchor(anchor: DatasetAnchor) -> Any:
     return ray.put(anchor)
 
 
-def _store_location_options(options: Optional[dict[str, Any]]) -> dict[str, Any]:
-    # Only physical addressing belongs in a receipt. Credentials can rotate
-    # between fragment staging and commit.
-    selectors = {
-        "account_name",
-        "azure_storage_account_name",
-        "aws_profile",
-        "region",
-        "default_region",
-        "aws_region",
-        "aws_default_region",
-        "use_emulator",
-        "azure_storage_use_emulator",
-        "use_opendal",
-        "goosefs_master_addr",
-        "goosefs_root",
-        "revision",
-        "hf_revision",
-        "endpoint",
-        "endpoint_url",
-        "aws_endpoint",
-        "aws_endpoint_url",
-        "azure_endpoint",
-        "azure_storage_endpoint",
-        "azure_use_fabric_endpoint",
-        "use_fabric_endpoint",
-        "oss_endpoint",
-        "cos_endpoint",
-        "tos_endpoint",
+def _store_location_options(options: dict[str, Any]) -> dict[str, Any]:
+    # Include unknown options: a provider can use them to select a backend.
+    # Plain credentials and HTTP timeouts may change between the two stages.
+    runtime_only = {
+        "access_key_id",
+        "aws_access_key_id",
+        "secret_access_key",
+        "aws_secret_access_key",
+        "token",
+        "aws_token",
+        "session_token",
+        "aws_session_token",
+        "google_storage_token",
+        "bearer_token",
+        "azure_storage_token",
+        "azure_storage_account_key",
+        "connect_timeout",
+        "timeout",
     }
-    return {
-        key: value for key, value in (options or {}).items() if key.lower() in selectors
-    }
+    bound = {}
+    for name, value in options.items():
+        if name.lower() in runtime_only:
+            continue
+        if name.lower() in {"google_service_account_key", "service_account_key"}:
+            # GCS credentials can include the object-store URL. Retain all
+            # fields except the signing identity when comparing inline JSON.
+            try:
+                account = json.loads(value)
+            except (TypeError, ValueError):
+                account = None
+            if isinstance(account, dict):
+                value = {
+                    k: v
+                    for k, v in account.items()
+                    if k not in {"private_key", "private_key_id", "client_email"}
+                }
+                if not value:
+                    continue
+        bound[name] = value
+    return bound
 
 
 def fragment_target_id(
