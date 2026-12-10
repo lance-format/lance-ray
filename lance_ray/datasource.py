@@ -23,6 +23,11 @@ if TYPE_CHECKING:
     import lance
 
 
+# pylance 15 returns Blob v2 bytes as LargeBinary with this unnamed extension
+# marker. A named Arrow extension carries ARROW:extension:name as well.
+_BLOB_V2_SCAN_METADATA = {b"ARROW:extension:metadata": b""}
+
+
 class LanceDatasource(Datasource):
     """Lance datasource, for reading Lance dataset."""
 
@@ -359,14 +364,15 @@ def _read_fragments(
     for batch in scanner.to_reader():
         table = pa.Table.from_batches([batch])
 
-        # ``all_binary`` exposes blob v2 bytes as LargeBinary carrying
-        # extension metadata. Ray should see a plain LargeBinary field; the
-        # legacy blob marker is part of the dataset schema and stays.
+        # ``all_binary`` exposes blob v2 bytes as LargeBinary carrying an
+        # unnamed Arrow extension marker. Ray should see a plain LargeBinary
+        # field. Strip only that exact marker: a named extension's metadata
+        # also contains ARROW:extension:name, and dropping it would lose the
+        # extension's identity. The legacy blob marker stays as well.
         for index, field in enumerate(table.schema):
             if (
                 field.type == pa.large_binary()
-                and field.metadata
-                and b"ARROW:extension:metadata" in field.metadata
+                and field.metadata == _BLOB_V2_SCAN_METADATA
             ):
                 table = table.set_column(
                     index,

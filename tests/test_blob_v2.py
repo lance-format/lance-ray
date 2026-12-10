@@ -18,7 +18,7 @@ from __future__ import annotations
 import inspect
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
@@ -282,6 +282,45 @@ def test_blob_v2_read_preserves_empty_and_null(
 
     rows = lr.read_lance(path, with_metadata=with_metadata).take_all()
     assert {row["id"]: row["blob"] for row in rows} == dict(enumerate(payloads))
+
+
+def test_read_fragments_preserves_named_extension_metadata(tmp_path: Path) -> None:
+    """Only the unnamed Blob v2 marker is normalized away."""
+
+    class NamedBinary(pa.ExtensionType):
+        def __init__(self) -> None:
+            super().__init__(pa.large_binary(), "lance_ray.test.named_binary")
+
+        def __arrow_ext_serialize__(self) -> bytes:
+            return b'{"crs":"EPSG:4326"}'
+
+        @classmethod
+        def __arrow_ext_deserialize__(
+            cls, storage_type: pa.DataType, serialized: bytes
+        ) -> NamedBinary:
+            return cls()
+
+    ext = NamedBinary()
+    # pyarrow-stubs types register_extension_type as PyExtensionType only.
+    pa.register_extension_type(cast(Any, ext))
+    try:
+        array = pa.ExtensionArray.from_storage(
+            ext, pa.array([b"a", b"b"], type=pa.large_binary())
+        )
+        ds = lance.write_dataset(
+            pa.table({"ext": array}), str(tmp_path / "extension.lance")
+        )
+    finally:
+        pa.unregister_extension_type("lance_ray.test.named_binary")
+
+    field = ds.schema.field("ext")
+    assert field.type == pa.large_binary()
+    assert field.metadata is not None
+    assert field.metadata[b"ARROW:extension:name"] == b"lance_ray.test.named_binary"
+
+    fragment_ids = [fragment.fragment_id for fragment in ds.get_fragments()]
+    blocks = list(_read_fragments(fragment_ids, ds, {}))
+    assert [block.schema.field("ext").metadata for block in blocks] == [field.metadata]
 
 
 def test_is_blob_field_classifies_v2_and_legacy(tmp_path: Path) -> None:
