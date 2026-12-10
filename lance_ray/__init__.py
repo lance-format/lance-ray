@@ -12,6 +12,7 @@ from .compaction import compact_database, compact_files
 
 # Main imports
 from .datasink import LanceFragmentCommitter
+from .delete import delete
 
 # Fragment API imports
 from .fragment import LanceFragmentWriter
@@ -29,6 +30,7 @@ from .search import vector_search
 __all__ = [
     "read_lance",
     "write_lance",
+    "delete",
     "vector_search",
     "init_global_pool",
     "set_global_pool",
