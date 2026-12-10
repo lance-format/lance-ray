@@ -255,7 +255,8 @@ def _map_async_with_pool(
     results of the other batches are worthless once one fails.
 
     If supplied, ``on_result(index, result)`` receives each acknowledged terminal
-    result once on the driver, including the batch that stops a fail-fast run.
+    result once on the driver, including the batch that stops a fail-fast run and
+    any sibling that had already finished alongside it.
 
     Workers are actors created with ``ray_remote_args`` (``num_cpus=0`` unless
     given, like Ray's Pool). A worker whose process dies is dropped from the
@@ -328,6 +329,25 @@ def _map_async_with_pool(
             if on_result is not None:
                 on_result(index, result)
             if failed and fail_fast:
+                # A sibling can have finished alongside the failure. Acknowledge
+                # its result before stopping, or the caller cannot clean up the
+                # files that successful rewrite already wrote.
+                ready: list[Any] = []
+                if in_flight:
+                    ready, _ = ray.wait(
+                        list(in_flight), num_returns=len(in_flight), timeout=0
+                    )
+                for sibling in ready:
+                    _, sibling_index, _ = in_flight.pop(sibling)
+                    try:
+                        sibling_result = ray.get(sibling)
+                    except Exception:
+                        continue
+                    if (
+                        on_result is not None
+                        and sibling_result.get("status") == "success"
+                    ):
+                        on_result(sibling_index, sibling_result)
                 raise RuntimeError(result.get("error"))
         return [results[i] for i in range(len(fragment_batches))]
     except Exception as exc:

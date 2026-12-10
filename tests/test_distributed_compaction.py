@@ -16,6 +16,7 @@ from lance.file import LanceFileSession
 from lance.lance import CompactionMetrics
 from lance.optimize import Compaction, CompactionOptions
 from lance_ray import compaction as compaction_mod
+from lance_ray import index as index_mod
 
 import pandas as pd
 from _ray_test_support import fail_first_attempt
@@ -775,6 +776,69 @@ class TestCompactionTaskFailures:
 
         assert set(os.listdir(path / "data")) == files_before
         assert lance.dataset(str(path)).version == version_before
+
+    def test_fail_fast_acknowledges_ready_siblings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A success finishing alongside the failure is acknowledged before the raise."""
+        from types import SimpleNamespace
+
+        class Ref:
+            def __init__(self, value: Any) -> None:
+                self.value = value
+
+        class Ready:
+            def remote(self) -> Ref:
+                return Ref("ready")
+
+        class Run:
+            def remote(self, handler: Any, batch: int) -> Ref:
+                return Ref(handler(batch))
+
+        class Worker:
+            def __init__(self) -> None:
+                self.run = Run()
+                self.__ray_ready__ = Ready()
+
+        class WorkerClass:
+            def remote(self) -> Worker:
+                return Worker()
+
+        def handler(batch: int) -> dict[str, Any]:
+            if batch == 1:
+                return {"status": "error", "error": "boom"}
+            return {"status": "success", "fragments": [batch]}
+
+        def wait(refs: list[Any], *, num_returns: int, timeout: Any = None) -> Any:
+            if timeout == 0:
+                return list(refs), []
+            # The last dispatched ref wins when several finish together.
+            return [refs[-1]], refs[:-1]
+
+        monkeypatch.setattr(
+            index_mod,
+            "ray",
+            SimpleNamespace(
+                remote=lambda **kwargs: lambda cls: WorkerClass(),
+                wait=wait,
+                get=lambda ref: ref.value,
+                kill=lambda worker: None,
+            ),
+        )
+        acknowledged: list[int] = []
+
+        with pytest.raises(RuntimeError, match="boom"):
+            index_mod._map_async_with_pool(
+                lambda: handler,
+                [0, 1, 2],
+                num_workers=2,
+                ray_remote_args=None,
+                error_prefix="Compaction failed",
+                fail_fast=True,
+                on_result=lambda index, result: acknowledged.append(index),
+            )
+
+        assert acknowledged == [1, 0]
 
     def test_failed_tasks_are_retried(
         self, temp_dir: str, monkeypatch: pytest.MonkeyPatch
