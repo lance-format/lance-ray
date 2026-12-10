@@ -28,11 +28,8 @@ from ray.exceptions import ActorUnavailableError
 from .field_path import resolve_arrow_field_path, resolve_dataset_field_path
 from .utils import (
     DatasetAnchor,
-    get_namespace_kwargs,
-    has_namespace_params,
     open_anchor,
     open_dataset,
-    resolve_namespace_table,
     share_anchor,
     validate_uri_or_namespace,
 )
@@ -512,12 +509,7 @@ def _open_index_dataset(
         storage_options=storage_options,
         block_size=block_size,
     )
-    return anchor.open(
-        verify_snapshot=True,
-        namespace_client=dataset._namespace_client,
-        table_id=dataset._table_id,
-        namespace_client_managed_versioning=dataset._namespace_client_managed_versioning,
-    )
+    return anchor.open(dataset)
 
 
 def create_scalar_index(
@@ -734,15 +726,10 @@ def create_scalar_index(
             len(fragment_batches),
         )
 
-    anchor_ref = share_anchor(
-        DatasetAnchor.from_dataset(
-            dataset,
-            namespace_impl,
-            namespace_properties,
-            table_id,
-            block_size=block_size,
-        )
+    anchor = DatasetAnchor.from_dataset(
+        dataset, namespace_impl, namespace_properties, table_id, block_size=block_size
     )
+    anchor_ref = share_anchor(anchor)
 
     def create_fragment_handler() -> Any:
         return _handle_scalar_segment_index(
@@ -785,6 +772,7 @@ def create_scalar_index(
         name,
     )
 
+    anchor.open(dataset)
     updated_dataset = dataset.commit_existing_index_segments(
         index_name=name,
         column=column,
@@ -1478,15 +1466,14 @@ def create_index(
         "accelerator": accelerator,
         "build_kwargs": index_build_kwargs,
     }
-    anchor_ref = share_anchor(
-        DatasetAnchor.from_dataset(
-            dataset_obj,
-            namespace_impl,
-            namespace_properties,
-            table_id,
-            block_size=block_size,
-        )
+    anchor = DatasetAnchor.from_dataset(
+        dataset_obj,
+        namespace_impl,
+        namespace_properties,
+        table_id,
+        block_size=block_size,
     )
+    anchor_ref = share_anchor(anchor)
     if training_ray_remote_args is None:
         phase1 = _train_vector_index_models(dataset_obj, **training_kwargs)
     else:
@@ -1572,6 +1559,7 @@ def create_index(
     if not successful_results:
         raise RuntimeError("No successful vector index creation results found")
 
+    anchor.open(dataset_obj)
     updated_dataset = dataset_obj.commit_existing_index_segments(
         index_name=name,
         column=column,
@@ -1665,29 +1653,8 @@ def optimize_indices(
         num_indices_to_merge,
         retrain,
     )
-    validate_uri_or_namespace(uri, namespace_impl, table_id)
-
-    resolve_from_namespace = uri is None and has_namespace_params(
-        namespace_impl, table_id
-    )
-    uri, merged_storage_options = resolve_namespace_table(
+    dataset = open_dataset(
         uri, storage_options, namespace_impl, namespace_properties, table_id
-    )
-    if resolve_from_namespace:
-        logger.info(
-            "Resolved dataset URI from namespace (table_id=%s): %s",
-            table_id,
-            uri,
-        )
-
-    namespace_kwargs = get_namespace_kwargs(
-        namespace_impl, namespace_properties, table_id
-    )
-
-    dataset = LanceDataset(
-        uri,
-        storage_options=merged_storage_options,
-        **namespace_kwargs,
     )
     logger.info(
         "Loaded dataset: uri=%s, version=%s",

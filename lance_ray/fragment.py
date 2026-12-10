@@ -21,6 +21,7 @@ import pyarrow as pa
 from ray.data._internal.util import call_with_retry
 
 if TYPE_CHECKING:
+    from lance import LanceDataset
     from lance.fragment import FragmentMetadata
 
     import pandas as pd
@@ -35,10 +36,19 @@ __all__ = [
 
 from .pandas import pd_to_arrow
 from .utils import (
+    DatasetAnchor,
+    _absolute_uri,
+    find_write_dataset,
+    fragment_target_id,
+    get_namespace_kwargs,
     get_write_fragments_kwargs,
     materialize_initial_bases,
     normalize_initial_bases,
 )
+
+# pickle.loads reads one object and ignores trailing bytes. Keep the public
+# two-column format and the original FragmentMetadata object for older readers.
+_TARGET_TRAILER = b"LanceRayFragment\x01"
 
 FragmentBlock: TypeAlias = Union[pa.Table, "pd.DataFrame", dict[str, Any]]
 FragmentStream: TypeAlias = Iterable[FragmentBlock]
@@ -47,8 +57,9 @@ FragmentStreamFactory: TypeAlias = Callable[[], FragmentStream]
 
 def write_fragment(
     stream: FragmentStream | FragmentStreamFactory,
-    uri: str,
+    uri: "str | LanceDataset",
     *,
+    mode: str = "append",
     schema: Optional[pa.Schema] = None,
     max_rows_per_file: int = 64 * 1024 * 1024,
     max_bytes_per_file: Optional[int] = None,
@@ -134,6 +145,7 @@ def write_fragment(
         return write_fragments(
             reader,
             uri,
+            mode=mode,
             return_transaction=False,
             schema=attempt_schema,
             max_rows_per_file=max_rows_per_file,
@@ -410,6 +422,10 @@ class LanceFragmentWriter:
         Multiple attempts recreate the transformed stream from the original
         Arrow table, without IPC staging. The transform may execute more than
         once and must return complete, logically equivalent output each time.
+    mode : {"create", "append", "overwrite"}, optional
+        Fragment write mode. Defaults to append for an existing destination and
+        create for a new one. Set overwrite when replacing an existing table
+        so Lance assigns field IDs for the replacement schema.
 
     """
 
@@ -436,6 +452,7 @@ class LanceFragmentWriter:
         namespace_properties: Optional[dict[str, str]] = None,
         table_id: Optional[list[str]] = None,
         retry_params: Optional[dict[str, Any]] = None,
+        mode: Optional[Literal["create", "append", "overwrite"]] = None,
     ):
         if use_legacy_format is not None and data_storage_version is None:
             warnings.warn(
@@ -456,7 +473,46 @@ class LanceFragmentWriter:
             stacklevel=2,
         )
 
-        self.uri = uri
+        self.uri = _absolute_uri(uri)
+        namespace_kwargs = get_namespace_kwargs(
+            namespace_impl, namespace_properties, table_id
+        )
+        if namespace_kwargs:
+            from lance_namespace import DescribeTableRequest, TableNotFoundError
+
+            try:
+                info = namespace_kwargs["namespace_client"].describe_table(
+                    DescribeTableRequest(id=table_id, check_declared=True)
+                )
+            except TableNotFoundError:
+                pass
+            else:
+                namespace_kwargs["namespace_client_managed_versioning"] = (
+                    info.managed_versioning is True
+                )
+        target = find_write_dataset(
+            self.uri,
+            storage_options=storage_options,
+            base_store_params=base_store_params,
+            **namespace_kwargs,
+        )
+        self._anchor = (
+            DatasetAnchor.from_dataset(
+                target, namespace_impl, namespace_properties, table_id
+            )
+            if target is not None
+            else None
+        )
+        if mode is not None and mode not in ("create", "append", "overwrite"):
+            raise ValueError(f"Unknown write mode {mode!r}")
+        self._mode = mode or ("append" if self._anchor is not None else "create")
+        if self._mode == "append" and target is None:
+            raise ValueError("Cannot append fragments to a missing dataset")
+        if self._mode == "create" and target is not None:
+            raise ValueError(
+                "Cannot create fragments for an existing dataset in create mode"
+            )
+        self._target_id = fragment_target_id(self.uri, self._anchor, self._mode)
         self.schema = schema
         self.transform = transform if transform is not None else lambda x: x
 
@@ -512,7 +568,8 @@ class LanceFragmentWriter:
 
         fragments = write_fragment(
             stream_factory,
-            self.uri,
+            self._anchor.open() if self._anchor is not None else self.uri,
+            mode=self._mode,
             schema=self.schema,
             max_rows_per_file=self.max_rows_per_file,
             max_rows_per_group=self.max_rows_per_group,
@@ -533,7 +590,10 @@ class LanceFragmentWriter:
         )
         return pa.Table.from_pydict(
             {
-                "fragment": [pickle.dumps(fragment) for fragment, _ in fragments],
+                "fragment": [
+                    pickle.dumps(fragment) + _TARGET_TRAILER + self._target_id
+                    for fragment, _ in fragments
+                ],
                 "schema": [pickle.dumps(schema) for _, schema in fragments],
             }
         )

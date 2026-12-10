@@ -29,6 +29,166 @@ def _ids(path: Path) -> list[int]:
     return _column_ids(lance.dataset(str(path)).to_table())
 
 
+def test_fragment_write_rejects_competing_create(tmp_path: Path) -> None:
+    from lance_ray.datasink import LanceDatasink
+
+    path = tmp_path / "items"
+    sink = LanceDatasink(str(path))
+    sink.on_write_start()
+    staged = sink.write([pa.table({"id": [1]})], None)
+    lance.write_dataset(pa.table({"id": [2]}), path)
+    with pytest.raises(OSError):
+        sink.on_write_complete([staged])
+    assert lance.dataset(path).version == 1 and _ids(path) == [2]
+
+
+def test_namespace_create_rechecks_location_before_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from lance_ray.datasink import LanceDatasink
+
+    props = {
+        "root": str(tmp_path),
+        "manifest_enabled": "true",
+        "table_version_tracking_enabled": "true",
+    }
+    sink = LanceDatasink(
+        namespace_impl="dir", namespace_properties=props, table_id=["items"]
+    )
+    sink.on_write_start()
+    staged = sink.write([pa.table({"id": [1]})], None)
+    replacement = tmp_path / "other"
+    lance.write_dataset(pa.table({"id": [2]}), replacement)
+    client = Mock()
+    client.describe_table.return_value.location = str(replacement)
+    monkeypatch.setattr(
+        LanceDatasink,
+        "namespace_kwargs",
+        {"namespace_client": client, "table_id": ["items"]},
+    )
+    with pytest.raises(RuntimeError, match="location changed"):
+        sink.on_write_complete([staged])
+    assert _ids(replacement) == [2]
+
+
+def test_materialized_fragments_reject_replacement(tmp_path: Path) -> None:
+    from lance_ray.datasink import LanceFragmentCommitter
+    from lance_ray.fragment import LanceFragmentWriter
+
+    path = tmp_path / "items"
+    lance.write_dataset(pa.table({"id": [1]}), path)
+    staged = LanceFragmentWriter(str(path))(pa.table({"id": [2]})).select(
+        ["fragment", "schema"]
+    )
+    path.rename(tmp_path / "original")
+    lance.write_dataset(pa.table({"id": [3]}), path)
+    sink = LanceFragmentCommitter(str(path), mode="append")
+    sink.on_write_start()
+    with pytest.raises(ValueError, match="different destination snapshot"):
+        sink.write([staged], None)
+    assert lance.dataset(path).version == 1 and _ids(path) == [3]
+
+
+def test_streaming_append_plans_next_batch_from_its_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ray
+    from lance_ray import datasink
+    from lance_ray.fragment import write_fragment
+
+    path = tmp_path / "items"
+    lance.write_dataset(pa.table({"id": [1]}), path)
+    commit = lance.LanceDataset.commit
+    staged_versions: list[int] = []
+
+    def record_write(stream: Any, target: lance.LanceDataset, **kwargs: Any) -> Any:
+        staged_versions.append(target.version)
+        return write_fragment(stream, target, **kwargs)
+
+    def interleave(*args: Any, **kwargs: Any) -> lance.LanceDataset:
+        committed = commit(*args, **kwargs)
+        if committed.version == 2:
+            lance.write_dataset(pa.table({"id": [4]}), path, mode="append")
+        return committed
+
+    monkeypatch.setattr(datasink, "write_fragment", record_write)
+    monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(interleave))
+    rows = ray.data.from_arrow(pa.table({"id": [2, 3]}))
+    lr.write_lance(rows, str(path), mode="append", stream=True, batch_size=1)
+    assert staged_versions == [1, 2]
+    assert _ids(path) == [1, 2, 3, 4]
+
+
+def test_asof_read_retains_default_filter(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta
+
+    path = tmp_path / "items"
+    first = lance.write_dataset(pa.table({"id": [1, 2]}), path)
+    cutoff = cast(datetime, first.get_version()["timestamp"]) + timedelta(
+        microseconds=1
+    )
+    lance.write_dataset(pa.table({"id": [0]}), path, mode="append")
+    selected = lr.read_lance(
+        str(path),
+        dataset_options={
+            "asof": cutoff,
+            "default_scan_options": {"filter": "id < 2"},
+        },
+    )
+    assert selected.take_all() == [{"id": 1}]
+
+
+def test_fragment_overwrite_uses_replacement_field_ids(tmp_path: Path) -> None:
+    from lance_ray.datasink import LanceFragmentCommitter
+    from lance_ray.fragment import LanceFragmentWriter
+
+    path = str(tmp_path / "items")
+    dataset = lance.write_dataset(pa.table({"a": [1], "b": [2]}), path)
+    dataset.drop_columns(["a"])
+    data = pa.table({"b": [11]})
+    sink = LanceFragmentCommitter(path, mode="overwrite")
+    sink.on_write_start()
+    with pytest.raises(ValueError, match="write mode"):
+        sink.write([LanceFragmentWriter(path)(data)], None)
+    written = LanceFragmentWriter(path, mode="overwrite")(data)
+    sink.on_write_complete([sink.write([written], None)])
+    assert lance.dataset(path).to_table().to_pylist() == [{"b": 11}]
+
+
+def test_snapshot_comparison_preserves_metadata_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lance_ray._snapshot import _manifest_type
+
+    metadata: dict[str | bytes, str | bytes] = {f"k{i}": str(i) for i in range(12)}
+    schema = pa.schema(
+        [pa.field("id", pa.int64(), metadata=metadata)], metadata=metadata
+    )
+    path = tmp_path / "items"
+    data = pa.Table.from_arrays([pa.array([1, 2])], schema=schema)
+    dataset = lance.write_dataset(data, path, max_rows_per_file=1)
+
+    def unreadable(*args: Any) -> None:
+        raise ValueError("Unsupported historical transaction")
+
+    monkeypatch.setattr(lance.LanceDataset, "read_transaction", unreadable)
+    anchor = DatasetAnchor.from_dataset(dataset)
+    for _ in range(3):
+        assert anchor.open().to_table().equals(data, check_metadata=True)
+    # A view can retain the same timestamp and transaction but different fragments.
+    changed = _manifest_type().FromString(dataset._ds.serialized_manifest())
+    del changed.fragments[0]
+    view = lance.LanceDataset(
+        str(path),
+        version=dataset.version,
+        serialized_manifest=changed.SerializeToString(),
+    )
+    with pytest.raises(RuntimeError, match="differs from the planned"):
+        anchor._check_snapshot(view)
+
+
 def test_merge_columns_from_conflict_does_not_resurrect_deleted_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

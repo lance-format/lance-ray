@@ -24,7 +24,6 @@ from .utils import (
     APPEND_URI_NAMESPACE_CONFLICT,
     DatasetAnchor,
     has_namespace_params,
-    materialize_initial_bases,
     normalize_initial_bases,
     open_anchor,
     open_dataset,
@@ -284,29 +283,33 @@ def write_lance(
                 write_schema = ray_schema.base_schema
         _validate_legacy_blob_storage_version(write_schema)
 
-    # Fast path: non-streaming write using the Datasink API.
-    if not stream:
-        datasink = LanceDatasink(
-            uri,
-            table_id=table_id,
-            schema=schema,
-            mode=mode,
-            min_rows_per_file=min_rows_per_file,
-            max_rows_per_file=max_rows_per_file,
-            max_bytes_per_file=max_bytes_per_file,
-            data_storage_version=data_storage_version,
-            enable_stable_row_ids=enable_stable_row_ids,
-            storage_options=storage_options,
-            base_store_params=base_store_params,
-            initial_bases=initial_bases,
-            target_bases=target_bases,
-            target_all_bases=target_all_bases,
-            external_blob_mode=external_blob_mode,
-            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
-            namespace_impl=namespace_impl,
-            namespace_properties=namespace_properties,
+    if stream and has_namespace_params(namespace_impl, table_id):
+        raise ValueError(
+            "Streaming write with 'namespace_impl' + 'table_id' is not supported; "
+            "use non-stream mode or provide a direct 'uri'."
         )
 
+    datasink = LanceDatasink(
+        uri,
+        table_id=table_id,
+        schema=schema,
+        mode=mode,
+        min_rows_per_file=min_rows_per_file,
+        max_rows_per_file=max_rows_per_file,
+        max_bytes_per_file=max_bytes_per_file,
+        data_storage_version=data_storage_version,
+        enable_stable_row_ids=enable_stable_row_ids,
+        storage_options=storage_options,
+        base_store_params=base_store_params,
+        initial_bases=initial_bases,
+        target_bases=target_bases,
+        target_all_bases=target_all_bases,
+        external_blob_mode=external_blob_mode,
+        allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+        namespace_impl=namespace_impl,
+        namespace_properties=namespace_properties,
+    )
+    if not stream:
         ds.write_datasink(
             datasink,
             ray_remote_args=ray_remote_args or {},
@@ -314,51 +317,10 @@ def write_lance(
         )
         return
 
-    # Streaming path: commit one fragment per batch to minimize memory usage.
-    import lance
-
-    if (namespace_impl is not None or namespace_properties is not None) and table_id:
-        raise ValueError(
-            "Streaming write with 'namespace_impl' + 'table_id' is not supported; "
-            "use non-stream mode or provide a direct 'uri'.",
-        )
-
-    if uri is None:
-        raise ValueError(
-            "Streaming write requires 'uri' to be provided when no namespace is used.",
-        )
-
-    dest_uri: str = uri
-    dest_exists = False
-    dest_version: Optional[int] = None
-    base_store_params_kwargs: dict[str, Any] = {}
-    if base_store_params:
-        base_store_params_kwargs = {"base_store_params": base_store_params}
-
-    try:
-        _dest = lance.LanceDataset(
-            dest_uri,
-            storage_options=storage_options,
-            **base_store_params_kwargs,
-        )
-        dest_exists = True
-        dest_version = _dest.version
-    except Exception:
-        dest_exists = False
-        dest_version = None
-
-    # Enforce mode semantics.
-    if mode == "create" and dest_exists:
-        raise ValueError("Destination exists but mode='create' was specified.")
-    if mode == "append" and not dest_exists:
-        raise ValueError("Destination does not exist but mode='append' was specified.")
-
-    from .fragment import LanceFragmentWriter
-
+    datasink.on_write_start()
     effective_batch_size = batch_size if batch_size is not None else 1024
 
     rows_seen = 0
-    first_commit_done = False
 
     for batch in ds.iter_batches(
         batch_size=effective_batch_size, batch_format="pyarrow"
@@ -385,138 +347,14 @@ def write_lance(
         if tbl.num_rows == 0:
             continue
 
-        # Write this batch as one fragment and collect metadata.
-        fragment_initial_bases = (
-            initial_bases if mode == "create" and not first_commit_done else None
+        written = datasink._write_fragments([tbl], max_rows_per_group=min_rows_per_file)
+        if not written:
+            raise RuntimeError("No schema returned for a non-empty batch")
+        committed = datasink._commit_fragments(
+            written[0][1], [fragment for fragment, _ in written]
         )
-        writer = LanceFragmentWriter(
-            uri=dest_uri,
-            schema=schema,  # if None, writer infers from first batch (preserves Arrow metadata)
-            max_rows_per_file=max_rows_per_file,
-            max_bytes_per_file=max_bytes_per_file,
-            max_rows_per_group=min_rows_per_file,  # keep naming aligned with v1 semantics
-            data_storage_version=data_storage_version,
-            enable_stable_row_ids=enable_stable_row_ids,
-            storage_options=storage_options,
-            base_store_params=base_store_params,
-            initial_bases=fragment_initial_bases,
-            target_bases=target_bases,
-            target_all_bases=target_all_bases,
-            external_blob_mode=external_blob_mode,
-            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
-            namespace_impl=None,
-            namespace_properties=None,
-            table_id=None,
-        )
-        frag_tbl = writer(tbl)
-        fragments: list[Any] = []
-        schema_obj: Optional[pa.Schema] = None
-        frag_col = cast("list[bytes]", frag_tbl.column("fragment").to_pylist())
-        sch_col = cast("list[bytes]", frag_tbl.column("schema").to_pylist())
-        for frag_bytes, schema_bytes in zip(frag_col, sch_col, strict=False):
-            fragment = pickle.loads(frag_bytes)
-            fragments.append(fragment)
-            schema_obj = pickle.loads(schema_bytes)
-
-        if schema_obj is None:
-            raise RuntimeError(
-                "LanceFragmentWriter returned no fragments for a non-empty batch"
-            )
-
-        # Commit after each batch.
-        op: LanceOperation.BaseOperation
-        if not first_commit_done:
-            # First commit: respect mode.
-            if mode in ("create", "overwrite") or not dest_exists:
-                op = LanceOperation.Overwrite(
-                    schema_obj,
-                    fragments,
-                    initial_bases=(
-                        materialize_initial_bases(initial_bases)
-                        if mode == "create"
-                        else None
-                    ),
-                )
-                LanceDataset.commit(
-                    dest_uri,
-                    op,
-                    read_version=None,
-                    storage_options=storage_options,
-                    enable_stable_row_ids=enable_stable_row_ids,
-                    **base_store_params_kwargs,
-                )
-                first_commit_done = True
-                dest_exists = True
-                try:
-                    _dest = lance.LanceDataset(
-                        dest_uri,
-                        storage_options=storage_options,
-                        **base_store_params_kwargs,
-                    )
-                    dest_version = _dest.version
-                except Exception:
-                    dest_version = None
-            elif mode == "append":
-                op = LanceOperation.Append(fragments)
-                LanceDataset.commit(
-                    dest_uri,
-                    op,
-                    read_version=dest_version,
-                    storage_options=storage_options,
-                    enable_stable_row_ids=enable_stable_row_ids,
-                    **base_store_params_kwargs,
-                )
-                first_commit_done = True
-                try:
-                    _dest = lance.LanceDataset(
-                        dest_uri,
-                        storage_options=storage_options,
-                        **base_store_params_kwargs,
-                    )
-                    dest_version = _dest.version
-                except Exception:
-                    pass
-            else:
-                # Fallback: overwrite.
-                op = LanceOperation.Overwrite(
-                    schema_obj,
-                    fragments,
-                    initial_bases=(
-                        materialize_initial_bases(initial_bases)
-                        if mode == "create"
-                        else None
-                    ),
-                )
-                LanceDataset.commit(
-                    dest_uri,
-                    op,
-                    read_version=None,
-                    storage_options=storage_options,
-                    enable_stable_row_ids=enable_stable_row_ids,
-                    **base_store_params_kwargs,
-                )
-                first_commit_done = True
-        else:
-            # Subsequent commits always append.
-            op = LanceOperation.Append(fragments)
-            LanceDataset.commit(
-                dest_uri,
-                op,
-                read_version=dest_version,
-                storage_options=storage_options,
-                enable_stable_row_ids=enable_stable_row_ids,
-                **base_store_params_kwargs,
-            )
-            try:
-                _dest = lance.LanceDataset(
-                    dest_uri,
-                    storage_options=storage_options,
-                    **base_store_params_kwargs,
-                )
-                dest_version = _dest.version
-            except Exception:
-                pass
-
+        datasink._set_snapshot(committed)
+        datasink.mode = "append"
         rows_seen += tbl.num_rows
 
 
@@ -744,7 +582,7 @@ def add_columns(
     if new_schema is None:
         raise ValueError("No schema for new fragment found")
     op = LanceOperation.Merge(commit_messages, new_schema)
-    LanceDataset.commit(lance_ds, op, read_version=anchor.version)
+    LanceDataset.commit(anchor.open(), op, read_version=anchor.version)
 
 
 def _derive_fragid_from_rowaddr(batch: pa.Table) -> pa.Table:
@@ -1193,7 +1031,7 @@ def _merge_columns_from(
         raise ValueError("No fragments were processed")
 
     op = LanceOperation.Merge(commit_messages, new_schema)
-    LanceDataset.commit(lance_ds, op, read_version=lance_ds.version)
+    LanceDataset.commit(open_anchor(anchor_ref), op, read_version=lance_ds.version)
 
 
 def _validate_write_args(

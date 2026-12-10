@@ -7,7 +7,7 @@ import lance
 from lance.fragment import FragmentMetadata
 
 from .pool import get_or_create_pool
-from .utils import _absolute_uri, get_namespace_kwargs, validate_uri_or_namespace
+from .utils import DatasetAnchor, _absolute_uri, open_anchor, open_dataset, share_anchor
 
 
 def _partition_fragments(
@@ -74,11 +74,6 @@ def delete(
     when no rows match. A conflicting write can cause the commit to raise.
     Returns a dictionary with the number of newly deleted rows.
     """
-    if (namespace_impl is None) != (table_id is None):
-        raise ValueError("namespace_impl and table_id must be provided together")
-    if namespace_properties is not None and namespace_impl is None:
-        raise ValueError("namespace_properties requires namespace_impl and table_id")
-    validate_uri_or_namespace(uri, namespace_impl, table_id)
     if num_workers < 1:
         raise ValueError("num_workers must be positive")
     if not isinstance(predicate, str) or not predicate.strip():
@@ -86,22 +81,12 @@ def delete(
     if uri is not None:
         uri = _absolute_uri(uri)
 
-    def open_dataset(version: Optional[int] = None) -> lance.LanceDataset:
-        return lance.dataset(
-            uri,
-            version=version,
-            storage_options=storage_options,
-            **get_namespace_kwargs(namespace_impl, namespace_properties, table_id),
-        )
-
-    dataset = open_dataset()
-    planned_uri, version = _absolute_uri(dataset.uri), dataset.version
-
-    def run(fragment_ids: list[int]) -> tuple[list[FragmentMetadata], list[int], int]:
-        snapshot = open_dataset(version)
-        if _absolute_uri(snapshot.uri) != planned_uri:
-            raise RuntimeError("Table location changed during distributed delete")
-        return _delete_fragments(snapshot, fragment_ids, predicate)
+    dataset = open_dataset(
+        uri, storage_options, namespace_impl, namespace_properties, table_id
+    )
+    anchor = DatasetAnchor.from_dataset(
+        dataset, namespace_impl, namespace_properties, table_id
+    )
 
     fragments = dataset.get_fragments()
     workloads: list[tuple[int, Optional[int]]] = [
@@ -111,6 +96,13 @@ def delete(
     removed: list[int] = []
     deleted = 0
     if workloads:
+        anchor_ref = share_anchor(anchor)
+
+        def run(
+            fragment_ids: list[int],
+        ) -> tuple[list[FragmentMetadata], list[int], int]:
+            return _delete_fragments(open_anchor(anchor_ref), fragment_ids, predicate)
+
         workers = min(num_workers, len(workloads))
         with get_or_create_pool(
             processes=workers, ray_remote_args=ray_remote_args
@@ -125,5 +117,5 @@ def delete(
         # With no workers, Lance still needs to validate the predicate.
         dataset.count_rows(filter=predicate)
     operation = lance.LanceOperation.Delete(updated, removed, predicate)
-    lance.LanceDataset.commit(dataset, operation, read_version=version)
+    lance.LanceDataset.commit(anchor.open(), operation, read_version=anchor.version)
     return {"num_deleted_rows": deleted}

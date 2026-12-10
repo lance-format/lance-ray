@@ -1,4 +1,3 @@
-import os
 import pickle
 from collections.abc import Iterable, Iterator
 from typing import (
@@ -8,7 +7,6 @@ from typing import (
     Optional,
     Union,
 )
-from urllib.parse import unquote, urlparse
 
 import pyarrow as pa
 from lance_namespace import (
@@ -21,6 +19,7 @@ from ray.data._internal.util import _check_import
 from ray.data.datasource.datasink import Datasink, WriteResult
 
 from .fragment import (
+    _TARGET_TRAILER,
     FragmentStream,
     FragmentStreamFactory,
     prepare_fragment_write_options,
@@ -28,13 +27,20 @@ from .fragment import (
 )
 from .utils import (
     APPEND_URI_NAMESPACE_CONFLICT,
+    DatasetAnchor,
+    _absolute_uri,
+    _normalize_location,
+    find_write_dataset,
+    fragment_target_id,
     get_namespace_kwargs,
     get_or_create_namespace,
     materialize_initial_bases,
+    namespace_manages_versions,
     normalize_initial_bases,
 )
 
 if TYPE_CHECKING:
+    from lance import LanceDataset
     from lance.fragment import FragmentMetadata
     from lance_namespace import LanceNamespace
 
@@ -103,22 +109,6 @@ def _describe_table_if_present(
         return _describe_table(namespace, table_id)
     except TableNotFoundError:
         return None
-
-
-def _normalize_location(location: str) -> str:
-    """Normalize a location so equivalent spellings compare equal.
-
-    Local paths and ``file://`` URIs are compared in normalized filesystem
-    form, so ``/tmp/t.lance``, ``file:///tmp/t.lance`` and ``/tmp/./t.lance``
-    all denote the same dataset. Every other scheme only loses a trailing
-    slash: object-store keys are literal, so a ``.`` segment is key data
-    rather than navigation and must not be collapsed.
-    """
-    parsed = urlparse(location)
-    if parsed.scheme and parsed.scheme.lower() != "file":
-        return location.rstrip("/")
-    path = unquote(parsed.path) if parsed.scheme else location
-    return os.path.normpath(path)
 
 
 def _locations_conflict(uri: Optional[str], namespace_location: Optional[str]) -> bool:
@@ -222,6 +212,8 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
     ):
         super().__init__(*args, **kwargs)
 
+        if mode not in ("create", "append", "overwrite"):
+            raise ValueError(f"Unknown write mode {mode!r}")
         if initial_bases and mode != "create":
             raise ValueError("'initial_bases' can only be used with mode='create'")
 
@@ -238,6 +230,7 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
 
         self.table_id: Optional[list[str]]
         self.uri: Optional[str]
+        self._declared = False
         if namespace is not None and table_id is not None:
             self.table_id = table_id
 
@@ -254,6 +247,7 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
                     ns_location, ns_storage_options = _declare_table_at_location(
                         namespace, table_id, uri
                     )
+                    self._declared = True
                 else:
                     ns_location, ns_storage_options = existing
             else:
@@ -262,18 +256,20 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
                 ns_location, ns_storage_options = _declare_table_at_location(
                     namespace, table_id, uri
                 )
+                self._declared = True
 
             if ns_storage_options:
                 merged_storage_options.update(ns_storage_options)
             self.uri = _resolve_table_location(uri, ns_location, table_id)
         else:
             self.table_id = None
-            self.uri = uri
+            self.uri = _absolute_uri(uri) if uri is not None else None
 
         self.schema = schema
         self.mode = mode
         self.enable_stable_row_ids = enable_stable_row_ids
-        self.read_version: Optional[int] = None
+        self._anchor: Optional[DatasetAnchor] = None
+        self._managed_versioning = False
         self.storage_options = merged_storage_options
         self.base_store_params = base_store_params
         self.initial_bases = normalize_initial_bases(initial_bases)
@@ -304,29 +300,45 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
     def on_write_start(self, schema: Optional[pa.Schema] = None) -> None:
         _check_import(self, module="lance", package="pylance")
 
-        import lance
-
-        if self.mode == "append":
-            base_store_params_kwargs: dict[str, Any] = {}
-            if self.base_store_params:
-                base_store_params_kwargs = {"base_store_params": self.base_store_params}
-            ds = lance.LanceDataset(
+        namespace_kwargs = self.namespace_kwargs
+        if self.table_id is not None:
+            self._managed_versioning = namespace_manages_versions(
+                namespace_kwargs["namespace_client"],
+                self.table_id,
                 self.dataset_uri,
-                storage_options=self.storage_options,
-                **self.namespace_kwargs,
-                **base_store_params_kwargs,
+                declared=True,
             )
-            self.read_version = ds.version
-            if self.schema is None:
-                self.schema = ds.schema
+        if self._declared:
+            return
+        ds = find_write_dataset(
+            self.dataset_uri,
+            storage_options=self.storage_options,
+            base_store_params=self.base_store_params,
+            namespace_client_managed_versioning=self._managed_versioning,
+            **namespace_kwargs,
+        )
+        if ds is None:
+            if self.mode == "append":
+                raise ValueError(
+                    "Destination does not exist but mode='append' was specified."
+                )
+            return
+        if self.mode == "create":
+            raise ValueError("Destination exists but mode='create' was specified.")
+        self._set_snapshot(ds)
+        if self.mode == "append" and self.schema is None:
+            self.schema = ds.schema
+
+    def _set_snapshot(self, ds: "LanceDataset") -> None:
+        self._anchor = DatasetAnchor.from_dataset(
+            ds, self._namespace_impl, self._namespace_properties, self.table_id
+        )
 
     def on_write_complete(
         self,
         write_result: WriteResult[WriteReturn] | list[WriteReturn],
     ) -> None:
         import warnings
-
-        import lance
 
         if not write_result:
             warnings.warn(
@@ -363,7 +375,14 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
         # Skip commit when there are no fragments.
         if not schema:
             return
-        op: Optional[lance.LanceOperation.BaseOperation] = None
+        self._commit_fragments(schema, fragments)
+
+    def _commit_fragments(
+        self, schema: pa.Schema, fragments: list["FragmentMetadata"]
+    ) -> "LanceDataset":
+        import lance
+
+        op: lance.LanceOperation.BaseOperation
         if self.mode in {"create", "overwrite"}:
             op = lance.LanceOperation.Overwrite(
                 schema,
@@ -374,21 +393,38 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
                     else None
                 ),
             )
-        elif self.mode == "append":
+        else:
             op = lance.LanceOperation.Append(fragments)
-        if op:
-            base_store_params_kwargs: dict[str, Any] = {}
-            if self.base_store_params:
-                base_store_params_kwargs = {"base_store_params": self.base_store_params}
-            lance.LanceDataset.commit(
-                self.dataset_uri,
-                op,
-                read_version=self.read_version,
-                storage_options=self.storage_options,
-                enable_stable_row_ids=self.enable_stable_row_ids,
-                **self.namespace_kwargs,
-                **base_store_params_kwargs,
+        target = self._anchor.open() if self._anchor is not None else None
+        commit_kwargs = self.namespace_kwargs
+        if (
+            target is None
+            and self.table_id is not None
+            and (
+                namespace_manages_versions(
+                    commit_kwargs["namespace_client"],
+                    self.table_id,
+                    self.dataset_uri,
+                    declared=True,
+                )
+                != self._managed_versioning
             )
+        ):
+            raise RuntimeError(
+                "Namespace version management changed since write planning"
+            )
+        if self.mode != "append":
+            commit_kwargs["max_retries"] = 0
+        return lance.LanceDataset.commit(
+            target if target is not None else self.dataset_uri,
+            op,
+            read_version=target.version if target is not None else 0,
+            storage_options=self.storage_options,
+            enable_stable_row_ids=self.enable_stable_row_ids,
+            base_store_params=self.base_store_params,
+            namespace_client_managed_versioning=self._managed_versioning,
+            **commit_kwargs,
+        )
 
 
 class LanceDatasink(_BaseLanceDatasink):
@@ -529,8 +565,6 @@ class LanceDatasink(_BaseLanceDatasink):
         self.target_all_bases = target_all_bases
         self.external_blob_mode = external_blob_mode
         self.allow_external_blob_outside_bases = allow_external_blob_outside_bases
-        # if mode is append, read_version is read from existing dataset.
-        self.read_version: Optional[int] = None
 
         match = []
         match.extend(self.WRITE_FRAGMENTS_ERRORS_TO_RETRY)
@@ -564,9 +598,23 @@ class LanceDatasink(_BaseLanceDatasink):
 
             stream = stream_factory
 
-        fragments_and_schema = write_fragment(
+        fragments_and_schema = self._write_fragments(stream)
+        return [
+            (pickle.dumps(fragment), pickle.dumps(schema))
+            for fragment, schema in fragments_and_schema
+        ]
+
+    def _write_fragments(
+        self,
+        stream: FragmentStream | FragmentStreamFactory,
+        *,
+        max_rows_per_group: Optional[int] = 1024,
+    ) -> list[tuple["FragmentMetadata", pa.Schema]]:
+        return write_fragment(
             stream,
-            self.dataset_uri,
+            self._anchor.open() if self._anchor is not None else self.dataset_uri,
+            mode=self.mode,
+            max_rows_per_group=max_rows_per_group,
             schema=self.schema,
             max_rows_per_file=self.max_rows_per_file,
             max_bytes_per_file=self.max_bytes_per_file,
@@ -584,10 +632,6 @@ class LanceDatasink(_BaseLanceDatasink):
             table_id=self.table_id,
             retry_params=self._retry_params,
         )
-        return [
-            (pickle.dumps(fragment), pickle.dumps(schema))
-            for fragment, schema in fragments_and_schema
-        ]
 
 
 class LanceFragmentCommitter(_BaseLanceDatasink):
@@ -595,6 +639,10 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
 
     This is used with `LanceFragmentWriter` to write large-than-memory data to
     lance file.
+
+    Results from LanceFragmentWriter carry their planned destination and write
+    mode inside the serialized fragment. For externally generated or legacy
+    fragments, the caller is responsible for supplying matching metadata.
     """
 
     @property
@@ -611,13 +659,27 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
     ) -> WriteReturn:
         """Passthrough the fragments to commit phase"""
         v: WriteReturn = []
+        expected = fragment_target_id(self.dataset_uri, self._anchor, self.mode)
+        trailer_size = len(_TARGET_TRAILER) + len(expected)
         for block in blocks:
             # If block is empty, skip to get "fragment" and "schema" filed
             if len(block) == 0:
                 continue
 
+            if not isinstance(block, pa.Table):
+                block = pa.Table.from_pandas(block)
             for fragment, schema in zip(
                 block["fragment"].to_pylist(), block["schema"].to_pylist(), strict=False
             ):
+                if not isinstance(fragment, bytes) or not isinstance(schema, bytes):
+                    raise ValueError("Expected serialized fragment metadata and schema")
+                trailer = fragment[-trailer_size:]
+                if (
+                    trailer.startswith(_TARGET_TRAILER)
+                    and trailer != _TARGET_TRAILER + expected
+                ):
+                    raise ValueError(
+                        "Fragments were staged for a different destination snapshot or write mode"
+                    )
                 v.append((fragment, schema))
         return v
