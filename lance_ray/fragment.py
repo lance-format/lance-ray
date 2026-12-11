@@ -35,9 +35,12 @@ __all__ = [
 
 from .pandas import pd_to_arrow
 from .utils import (
+    get_or_create_namespace,
     get_write_fragments_kwargs,
+    managed_table_has_version,
     materialize_initial_bases,
     normalize_initial_bases,
+    normalize_table_location,
 )
 
 FragmentBlock: TypeAlias = Union[pa.Table, "pd.DataFrame", dict[str, Any]]
@@ -66,6 +69,7 @@ def write_fragment(
     namespace_impl: Optional[str] = None,
     namespace_properties: Optional[dict[str, str]] = None,
     table_id: Optional[list[str]] = None,
+    managed_read_version: Optional[int] = None,
     retry_params: Optional[dict[str, Any]] = None,
 ) -> list[tuple["FragmentMetadata", pa.Schema]]:
     """Write uncommitted fragments, checking their total row count against input.
@@ -83,6 +87,7 @@ def write_fragment(
     No input is staged or serialized for replay. Row-count validation does not
     check content equivalence or clean up files from failed attempts.
     """
+    from lance import LanceDataset
     from lance.dependencies import _PANDAS_AVAILABLE
     from lance.dependencies import pandas as pd
     from lance.fragment import DEFAULT_MAX_BYTES_PER_FILE, write_fragments
@@ -116,6 +121,18 @@ def write_fragment(
         write_kwargs = get_write_fragments_kwargs(
             namespace_impl, namespace_properties, table_id
         )
+        # A URI destination lets PyLance discover the physical latest manifest.
+        # Use the planned catalog schema, field IDs and bases for managed writes.
+        destination: str | LanceDataset = uri
+        if managed_read_version is not None:
+            destination = LanceDataset(
+                uri,
+                version=managed_read_version,
+                storage_options=storage_options,
+                base_store_params=base_store_params,
+                namespace_client_managed_versioning=True,
+                **write_kwargs,
+            )
         initial_bases_kwargs: dict[str, Any] = {}
         if initial_bases:
             initial_bases_kwargs["initial_bases"] = materialize_initial_bases(
@@ -133,7 +150,7 @@ def write_fragment(
 
         return write_fragments(
             reader,
-            uri,
+            destination,
             return_transaction=False,
             schema=attempt_schema,
             max_rows_per_file=max_rows_per_file,
@@ -349,8 +366,9 @@ class LanceFragmentWriter:
         - namespace.describe_table(DescribeTableRequest(id=table_id)) to get existing table
         - namespace.create_empty_table(CreateEmptyTableRequest(id=table_id)) to create new table
 
-        Then use the returned location as the uri. This ensures all distributed workers
-        write to the same resolved location.
+        Use the returned location as the URI. For a managed table, also pass the
+        same namespace configuration and table ID to this writer and the
+        committer so the fragments can be tied to the table's catalog version.
     transform : Callable[[pa.Table], Union[pa.Table, Iterable[pa.Table]]], optional
         A callable to transform the input batch. Default is None. Each retry
         invokes it again with the same original Arrow table. It must produce
@@ -476,6 +494,44 @@ class LanceFragmentWriter:
         self.namespace_properties = namespace_properties
         self.table_id = table_id
         self.retry_params = retry_params
+        self._managed_read_version: Optional[int] = None
+        if namespace_impl is not None and table_id is not None:
+            from lance import LanceDataset
+            from lance_namespace import DescribeTableRequest, TableNotFoundError
+
+            namespace = get_or_create_namespace(namespace_impl, namespace_properties)
+            if namespace is not None:
+                try:
+                    table = namespace.describe_table(
+                        DescribeTableRequest(id=table_id, check_declared=True)
+                    )
+                except TableNotFoundError:
+                    # A committer may declare this location later. No published
+                    # schema was available when the fragments were staged.
+                    self._managed_read_version = 0
+                    return
+                if getattr(table, "managed_versioning", None) is True:
+                    self._managed_read_version = 0
+                    if table.location is None or normalize_table_location(
+                        uri
+                    ) != normalize_table_location(table.location):
+                        # The namespace can vend credentials for another URI.
+                        # Its table is not the destination of these fragments.
+                        return
+                    self.storage_options = {
+                        **(storage_options or {}),
+                        **(table.storage_options or {}),
+                    }
+                    if not managed_table_has_version(namespace, table_id, table):
+                        return
+                    self._managed_read_version = LanceDataset(
+                        uri,
+                        storage_options=self.storage_options,
+                        base_store_params=base_store_params,
+                        namespace_client=namespace,
+                        table_id=table_id,
+                        namespace_client_managed_versioning=True,
+                    ).version
 
     def __call__(
         self, batch: Union[pa.Table, "pd.DataFrame", dict[str, Any]]
@@ -529,11 +585,30 @@ class LanceFragmentWriter:
             namespace_impl=self.namespace_impl,
             namespace_properties=self.namespace_properties,
             table_id=self.table_id,
+            managed_read_version=self._managed_read_version or None,
             retry_params=self.retry_params,
         )
-        return pa.Table.from_pydict(
+        result = pa.Table.from_pydict(
             {
                 "fragment": [pickle.dumps(fragment) for fragment, _ in fragments],
                 "schema": [pickle.dumps(schema) for _, schema in fragments],
             }
         )
+        if self._managed_read_version is not None:
+            snapshot = {
+                "uri": normalize_table_location(self.uri),
+                "table_id": self.table_id,
+                "version": self._managed_read_version,
+            }
+            snapshot_type = pa.struct(
+                [
+                    ("uri", pa.string()),
+                    ("table_id", pa.list_(pa.string())),
+                    ("version", pa.uint64()),
+                ]
+            )
+            result = result.append_column(
+                "_lance_managed_snapshot",
+                pa.array([snapshot] * len(fragments), type=snapshot_type),
+            )
+        return result

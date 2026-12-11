@@ -1,11 +1,19 @@
 """Unit tests for how the datasink resolves a URI against a Lance namespace."""
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, Optional
 
+import lance
+import lance_namespace as ln
+import lance_ray as lr
+import pyarrow as pa
 import pytest
+import ray
+from lance.namespace import RestAdapter, RestNamespace
 from lance_namespace import TableAlreadyExistsError, TableNotFoundError
 from lance_ray.datasink import LanceDatasink
+from lance_ray.utils import get_or_create_namespace
 
 WriteMode = Literal["create", "append", "overwrite"]
 
@@ -13,6 +21,259 @@ WriteMode = Literal["create", "append", "overwrite"]
 TableInfo = tuple[Optional[str], Optional[dict[str, str]]]
 
 TABLE_ID = ["sales", "orders"]
+
+
+def test_managed_namespace_publishes_batch_and_staged_writes(tmp_path: Path) -> None:
+    table_id = ["orders"]
+    config = {"root": str(tmp_path), "table_version_tracking_enabled": "true"}
+    with RestAdapter("dir", config, port=0) as server:
+        props = {
+            "uri": f"http://127.0.0.1:{server.port}",
+            "ops_metrics_enabled": "true",
+        }
+        args: dict[str, Any] = dict(
+            namespace_impl="rest", namespace_properties=props, table_id=table_id
+        )
+        client = get_or_create_namespace("rest", props)
+        assert isinstance(client, RestNamespace)
+
+        def check(version: int, ids: list[int]) -> str:
+            # The directory backend also discovers physical manifests. Check that
+            # the writer actually registered each version through the REST API.
+            assert (
+                client.retrieve_ops_metrics().get("create_table_version", 0) == version
+            )
+            reader = ln.connect("rest", props)
+            assert reader.describe_table(
+                ln.DescribeTableRequest(id=table_id)
+            ).managed_versioning
+            ds = lance.dataset(namespace_client=reader, table_id=table_id)
+            assert ds.version == version
+            assert ds.to_table()["id"].to_pylist() == ids
+            return ds.uri
+
+        def write(mode: WriteMode, value: int) -> None:
+            data = pa.table({"id": [value]})
+            lr.write_lance(
+                ray.data.from_arrow(data), schema=data.schema, mode=mode, **args
+            )
+
+        write("create", 1)
+        uri = check(1, [1])
+        write("append", 2)
+        check(2, [1, 2])
+        write("overwrite", 3)
+        check(3, [3])
+        data = pa.table({"id": [4]})
+        ray.data.from_arrow(data).map_batches(
+            lr.LanceFragmentWriter(uri, schema=data.schema, **args),
+            batch_format="pyarrow",
+        ).write_datasink(lr.LanceFragmentCommitter(mode="append", **args))
+        check(4, [3, 4])
+
+
+@pytest.mark.parametrize("staged", [False, True], ids=["batch", "staged"])
+def test_managed_overwrite_keeps_fragment_field_ids(
+    tmp_path: Path, staged: bool
+) -> None:
+    config = {"root": str(tmp_path), "table_version_tracking_enabled": "true"}
+    with RestAdapter("dir", config, port=0) as server:
+        props = {"uri": f"http://127.0.0.1:{server.port}"}
+        table_id = ["events"]
+        client = ln.connect("rest", props)
+        initial = pa.table({"a": [1], "b": [2], "c": [3]})
+        ds = lance.write_dataset(initial, namespace_client=client, table_id=table_id)
+        ds.drop_columns(["a"])
+        data = pa.table({"b": [20], "c": [30]})
+        args: dict[str, Any] = dict(
+            namespace_impl="rest", namespace_properties=props, table_id=table_id
+        )
+        if staged:
+            receipt = lr.LanceFragmentWriter(ds.uri, schema=data.schema, **args)(data)
+            sink = lr.LanceFragmentCommitter(mode="overwrite", **args)
+            sink.on_write_start()
+            sink.on_write_complete([sink.write([receipt], None)])
+        else:
+            lr.write_lance(ray.data.from_arrow(data), mode="overwrite", **args)
+        reader = lance.dataset(
+            namespace_client=ln.connect("rest", props), table_id=table_id
+        )
+        assert reader.version == 3
+        assert reader.to_table().equals(data)
+
+
+@pytest.mark.parametrize("replace_fields", [False, True])
+def test_staged_managed_overwrite_checks_field_identity(
+    tmp_path: Path, replace_fields: bool
+) -> None:
+    props = {"root": str(tmp_path), "table_version_tracking_enabled": "true"}
+    namespace = ln.connect("dir", props)
+    table_id = ["events"]
+    nsargs: dict[str, Any] = dict(namespace_client=namespace, table_id=table_id)
+    args: dict[str, Any] = dict(
+        namespace_impl="dir", namespace_properties=props, table_id=table_id
+    )
+    data = pa.table({"b": [20], "c": [30]})
+    ds = lance.write_dataset(data, **nsargs)
+    original = ds.lance_schema
+    receipt = lr.LanceFragmentWriter(ds.uri, schema=data.schema, **args)(data)
+    if replace_fields:
+        ds.add_columns(pa.table({"keep": [1]}))
+        ds.drop_columns(["b", "c"])
+        ds.add_columns(pa.table({"b": [200], "c": [300]}))
+        ds.drop_columns(["keep"])
+        assert ds.schema.equals(data.schema)
+        assert ds.lance_schema != original
+    else:
+        lance.write_dataset(data, mode="append", **nsargs)
+    committer = lr.LanceFragmentCommitter(mode="overwrite", **args)
+    committer.on_write_start()
+    fragments = committer.write([receipt], None)
+    if replace_fields:
+        with pytest.raises(ValueError, match="different Lance field identities"):
+            committer.on_write_complete([fragments])
+        assert lance.dataset(**nsargs).version == ds.version
+        assert lance.dataset(**nsargs).to_table().to_pylist() == [{"b": 200, "c": 300}]
+    else:
+        committer.on_write_complete([fragments])
+        assert lance.dataset(**nsargs).to_table().equals(data)
+
+
+def test_managed_fragment_staging_uses_planned_schema(tmp_path: Path) -> None:
+    properties = {"root": str(tmp_path), "table_version_tracking_enabled": "true"}
+    namespace = ln.connect("dir", properties)
+    table_id = ["events"]
+    data = pa.table({"id": [1]})
+    ds = lance.write_dataset(data, namespace_client=namespace, table_id=table_id)
+    args: dict[str, Any] = dict(
+        namespace_impl="dir", namespace_properties=properties, table_id=table_id
+    )
+    sink = LanceDatasink(mode="append", **args)
+    sink.on_write_start()
+    writer = lr.LanceFragmentWriter(ds.uri, schema=data.schema, **args)
+    # A later physical manifest has a schema incompatible with our pinned v1.
+    lance.write_dataset(pa.table({"id": ["unpublished"]}), ds.uri, mode="overwrite")
+    assert sink.read_version == 1
+    assert len(sink.write([data], ctx=None)) == 1
+    assert writer(data).num_rows == 1
+
+
+@pytest.mark.parametrize(
+    ("intervening_mode", "managed_writer"),
+    [("append", True), ("overwrite", True), ("overwrite", False)],
+)
+def test_staged_append_uses_writer_read_version(
+    tmp_path: Path, intervening_mode: str, managed_writer: bool
+) -> None:
+    props = {"root": str(tmp_path), "table_version_tracking_enabled": "true"}
+    namespace = ln.connect("dir", props)
+    nsargs: dict[str, Any] = dict(namespace_client=namespace, table_id=["events"])
+    args: dict[str, Any] = dict(
+        namespace_impl="dir", namespace_properties=props, table_id=["events"]
+    )
+    data = pa.table({"a": [10], "b": [20]})
+    ds = lance.write_dataset(data, **nsargs)
+    writer_args = args if managed_writer else {}
+    receipt = lr.LanceFragmentWriter(ds.uri, schema=data.schema, **writer_args)(data)
+    replacement = data.select(["b", "a"]) if intervening_mode == "overwrite" else data
+    lance.write_dataset(replacement, mode=intervening_mode, **nsargs)
+    committer = lr.LanceFragmentCommitter(mode="append", **args)
+    committer.on_write_start()
+    if not managed_writer:
+        # URI-only and persisted two-column receipts carry no snapshot.
+        assert receipt.column_names == ["fragment", "schema"]
+        with pytest.raises(ValueError, match="Restage.*namespace and table ID"):
+            committer.write([receipt], None)
+        assert lance.dataset(**nsargs).to_table().equals(replacement)
+        return
+    fragments = committer.write([receipt], None)
+    if intervening_mode == "overwrite":
+        # The new schema assigns the same field IDs to different names.
+        with pytest.raises(OSError, match="(?i)conflict"):
+            committer.on_write_complete([fragments])
+        assert lance.dataset(**nsargs).version == 2
+    else:
+        committer.on_write_complete([fragments])
+        assert lance.dataset(**nsargs).to_table().to_pylist() == data.to_pylist() * 3
+
+
+def test_managed_predeclared_table_can_publish_first_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lance.namespace import DirectoryNamespace
+
+    props = {"root": str(tmp_path), "table_version_tracking_enabled": "true"}
+    namespace = ln.connect("dir", props)
+    table_id = ["events"]
+    uri = namespace.declare_table(ln.DeclareTableRequest(id=table_id)).location
+    assert uri is not None
+    describe = DirectoryNamespace.describe_table
+
+    def unknown_status(
+        self: DirectoryNamespace, request: ln.DescribeTableRequest
+    ) -> ln.DescribeTableResponse:
+        response = describe(self, request)
+        response.is_only_declared = None
+        return response
+
+    monkeypatch.setattr(DirectoryNamespace, "describe_table", unknown_status)
+    args: dict[str, Any] = dict(
+        namespace_impl="dir", namespace_properties=props, table_id=table_id
+    )
+    data = pa.table({"id": [1]})
+    receipt = lr.LanceFragmentWriter(uri, schema=data.schema, **args)(data)
+    committer = lr.LanceFragmentCommitter(mode="overwrite", **args)
+    committer.on_write_start()
+    committer.on_write_complete([committer.write([receipt], None)])
+    assert (
+        lance.dataset(namespace_client=namespace, table_id=table_id)
+        .to_table()
+        .equals(data)
+    )
+    # Reusing the same receipt as an append would bind pre-v1 field IDs to
+    # a schema the writer never saw.
+    appender = lr.LanceFragmentCommitter(mode="append", **args)
+    appender.on_write_start()
+    with pytest.raises(ValueError, match="before the managed table's first version"):
+        appender.write([receipt], None)
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["not-declared", "other-uri"])
+def test_managed_committer_rejects_unbound_fragments(
+    tmp_path: Path, existing: bool
+) -> None:
+    properties = {"root": str(tmp_path), "table_version_tracking_enabled": "true"}
+    with RestAdapter("dir", properties, port=0) as server:
+        props = {"uri": f"http://127.0.0.1:{server.port}"}
+        client = ln.connect("rest", props)
+        table_id = ["events"]
+        args: dict[str, Any] = dict(
+            namespace_impl="rest", namespace_properties=props, table_id=table_id
+        )
+        nsargs: dict[str, Any] = dict(namespace_client=client, table_id=table_id)
+        data = pa.table({"a": [10], "b": [20]})
+        first = data.select(["b", "a"])
+        path = tmp_path / ("independent.lance" if existing else "events.lance")
+        if existing:
+            lance.write_dataset(first, **nsargs)
+        receipt = lr.LanceFragmentWriter(str(path), schema=data.schema, **args)(data)
+        if existing:
+            # A distinct URI can still use this namespace for credentials.
+            uri_sink = lr.LanceFragmentCommitter(uri=str(path), mode="create")
+            uri_sink.on_write_start()
+            uri_sink.on_write_complete([uri_sink.write([receipt], None)])
+            assert lance.dataset(path).to_table().equals(data)
+        else:
+            client.declare_table(ln.DeclareTableRequest(id=table_id))
+            lance.write_dataset(first, mode="overwrite", **nsargs)
+        sink = lr.LanceFragmentCommitter(mode="append", **args)
+        sink.on_write_start()
+        message = "different managed table" if existing else "first version"
+        with pytest.raises(ValueError, match=message):
+            sink.write([receipt], None)
+        reader = lance.dataset(**nsargs)
+        assert reader.version == 1
+        assert reader.to_table().equals(first)
 
 
 class _NamespaceDouble:
