@@ -3,9 +3,10 @@ import sys
 from collections.abc import Iterable, Sequence
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
+from urllib.parse import unquote, urlparse
 
 if TYPE_CHECKING:
-    from lance_namespace import LanceNamespace
+    from lance_namespace import DescribeTableResponse, LanceNamespace
 
 T = TypeVar("T")
 
@@ -13,6 +14,38 @@ T = TypeVar("T")
 _NAMESPACE_CACHE_SIZE = int(os.environ.get("LANCE_RAY_NAMESPACE_CACHE_SIZE", "16"))
 
 _PYLANCE_5 = (5, 0, 0)
+
+
+def managed_table_has_version(
+    namespace: "LanceNamespace", table_id: list[str], table: "DescribeTableResponse"
+) -> bool:
+    """A managed table can be declared before its first version is published."""
+    if getattr(table, "managed_versioning", None) is not True:
+        return False
+    if table.is_only_declared is not None:
+        return not table.is_only_declared
+    from lance_namespace import ListTableVersionsRequest
+
+    versions = namespace.list_table_versions(
+        ListTableVersionsRequest(id=table_id, descending=True, limit=1)
+    )
+    return bool(versions.versions)
+
+
+def normalize_table_location(location: str) -> str:
+    """Normalize a location so equivalent spellings compare equal.
+
+    Local paths and ``file://`` URIs are compared in normalized filesystem
+    form, so ``/tmp/t.lance``, ``file:///tmp/t.lance`` and ``/tmp/./t.lance``
+    all denote the same dataset. Every other scheme only loses a trailing
+    slash: object-store keys are literal, so a ``.`` segment is key data
+    rather than navigation and must not be collapsed.
+    """
+    parsed = urlparse(location)
+    if parsed.scheme and parsed.scheme.lower() != "file":
+        return location.rstrip("/")
+    path = unquote(parsed.path) if parsed.scheme else location
+    return os.path.normpath(path)
 
 
 def normalize_initial_bases(

@@ -1,6 +1,5 @@
-import os
 import pickle
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -8,11 +7,12 @@ from typing import (
     Optional,
     Union,
 )
-from urllib.parse import unquote, urlparse
 
 import pyarrow as pa
 from lance_namespace import (
+    DeclareTableResponse,
     DescribeTableRequest,
+    DescribeTableResponse,
     TableAlreadyExistsError,
     TableNotFoundError,
 )
@@ -30,26 +30,30 @@ from .utils import (
     APPEND_URI_NAMESPACE_CONFLICT,
     get_namespace_kwargs,
     get_or_create_namespace,
+    managed_table_has_version,
     materialize_initial_bases,
     normalize_initial_bases,
+    normalize_table_location,
 )
 
 if TYPE_CHECKING:
+    from lance import LanceDataset
     from lance.fragment import FragmentMetadata
+    from lance.lance import LanceSchema
     from lance_namespace import LanceNamespace
 
     import pandas as pd
 
-#: What a Lance write task hands back to the commit phase: one
-#: ``(pickled fragment, pickled schema)`` pair per written fragment.
-WriteReturn = list[tuple[bytes, bytes]]
+#: Staged managed fragments also carry their original read version.
+WriteReceipt = tuple[bytes, bytes] | tuple[bytes, bytes, int]
+WriteReturn = Sequence[WriteReceipt]
 
 
 def _declare_table_with_fallback(
     namespace: "LanceNamespace",
     table_id: list[str],
     location: Optional[str] = None,
-) -> tuple[Optional[str], Optional[dict[str, str]]]:
+) -> DeclareTableResponse:
     """Declare a table using declare_table, falling back to create_empty_table.
 
     ``location`` is the caller-requested table location. The namespace spec
@@ -57,17 +61,12 @@ def _declare_table_with_fallback(
     reject or ignore it; ``create_empty_table`` has no location field at all,
     which is why the fallback can only report the location it chose.
 
-    Returns:
-        Tuple of (uri, storage_options). The namespace protocol marks the
-        location as optional, so ``uri`` may be ``None``; the datasink raises
-        when it later needs a location it does not have.
     """
     try:
         from lance_namespace import DeclareTableRequest
 
         declare_request = DeclareTableRequest(id=table_id, location=location)
-        declare_response = namespace.declare_table(declare_request)
-        return declare_response.location, declare_response.storage_options
+        return namespace.declare_table(declare_request)
     except (AttributeError, NotImplementedError):
         # Fallback for older namespace implementations without declare_table
         if location is not None:
@@ -82,22 +81,27 @@ def _declare_table_with_fallback(
 
         create_request = CreateEmptyTableRequest(id=table_id)
         create_response = namespace.create_empty_table(create_request)
-        return create_response.location, create_response.storage_options
+        # The legacy create response has no versioning policy.
+        described = _describe_table_if_present(namespace, table_id)
+        return DeclareTableResponse(
+            location=create_response.location,
+            storage_options=create_response.storage_options,
+            managed_versioning=getattr(described, "managed_versioning", None),
+        )
 
 
 def _describe_table(
     namespace: "LanceNamespace", table_id: list[str]
-) -> tuple[Optional[str], Optional[dict[str, str]]]:
-    """Return the location and storage options of an already registered table."""
-    describe_response = namespace.describe_table(
+) -> DescribeTableResponse:
+    """Return the namespace's write location and policy for an existing table."""
+    return namespace.describe_table(
         DescribeTableRequest(id=table_id, check_declared=True)
     )
-    return describe_response.location, describe_response.storage_options
 
 
 def _describe_table_if_present(
     namespace: "LanceNamespace", table_id: list[str]
-) -> Optional[tuple[Optional[str], Optional[dict[str, str]]]]:
+) -> Optional[DescribeTableResponse]:
     """Return an existing table's metadata without mutating the namespace."""
     try:
         return _describe_table(namespace, table_id)
@@ -105,27 +109,11 @@ def _describe_table_if_present(
         return None
 
 
-def _normalize_location(location: str) -> str:
-    """Normalize a location so equivalent spellings compare equal.
-
-    Local paths and ``file://`` URIs are compared in normalized filesystem
-    form, so ``/tmp/t.lance``, ``file:///tmp/t.lance`` and ``/tmp/./t.lance``
-    all denote the same dataset. Every other scheme only loses a trailing
-    slash: object-store keys are literal, so a ``.`` segment is key data
-    rather than navigation and must not be collapsed.
-    """
-    parsed = urlparse(location)
-    if parsed.scheme and parsed.scheme.lower() != "file":
-        return location.rstrip("/")
-    path = unquote(parsed.path) if parsed.scheme else location
-    return os.path.normpath(path)
-
-
 def _locations_conflict(uri: Optional[str], namespace_location: Optional[str]) -> bool:
     """Whether a caller uri and a namespace location denote different places."""
     if uri is None or namespace_location is None:
         return False
-    return _normalize_location(uri) != _normalize_location(namespace_location)
+    return normalize_table_location(uri) != normalize_table_location(namespace_location)
 
 
 def _location_conflict_error(
@@ -165,7 +153,7 @@ def _declare_table_at_location(
     namespace: "LanceNamespace",
     table_id: list[str],
     uri: Optional[str],
-) -> tuple[Optional[str], Optional[dict[str, str]]]:
+) -> DeclareTableResponse:
     """Declare a table, undoing the registration when the location conflicts.
 
     A successful declare call created the registration, so a namespace that
@@ -173,13 +161,11 @@ def _declare_table_at_location(
     API has no dry-run that resolves a new table's location before registration;
     use deregistration, never drop_table, because the latter also deletes data.
     """
-    ns_location, ns_storage_options = _declare_table_with_fallback(
-        namespace, table_id, uri
-    )
-    if _locations_conflict(uri, ns_location):
-        note = _deregister_declared_table(namespace, table_id, ns_location)
-        raise _location_conflict_error(uri, ns_location, table_id, note)
-    return ns_location, ns_storage_options
+    table = _declare_table_with_fallback(namespace, table_id, uri)
+    if _locations_conflict(uri, table.location):
+        note = _deregister_declared_table(namespace, table_id, table.location)
+        raise _location_conflict_error(uri, table.location, table_id, note)
+    return table
 
 
 def _resolve_table_location(
@@ -238,34 +224,38 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
 
         self.table_id: Optional[list[str]]
         self.uri: Optional[str]
+        self._managed_versioning = False
+        self._stage_existing = False
+        self._overwrite_schema: Optional[LanceSchema] = None
         if namespace is not None and table_id is not None:
             self.table_id = table_id
 
-            ns_location: Optional[str]
-            ns_storage_options: Optional[dict[str, str]]
+            table: DescribeTableResponse | DeclareTableResponse
             if mode == "append":
                 if uri is not None:
                     raise ValueError(APPEND_URI_NAMESPACE_CONFLICT)
-                ns_location, ns_storage_options = _describe_table(namespace, table_id)
+                table = _describe_table(namespace, table_id)
             elif mode == "overwrite":
                 # Validate an existing registration before creating metadata.
                 existing = _describe_table_if_present(namespace, table_id)
                 if existing is None:
-                    ns_location, ns_storage_options = _declare_table_at_location(
-                        namespace, table_id, uri
-                    )
+                    table = _declare_table_at_location(namespace, table_id, uri)
                 else:
-                    ns_location, ns_storage_options = existing
+                    table = existing
+                    self._stage_existing = managed_table_has_version(
+                        namespace, table_id, existing
+                    )
             else:
                 if _describe_table_if_present(namespace, table_id) is not None:
                     raise TableAlreadyExistsError(f"Table {table_id!r} already exists.")
-                ns_location, ns_storage_options = _declare_table_at_location(
-                    namespace, table_id, uri
-                )
+                table = _declare_table_at_location(namespace, table_id, uri)
 
-            if ns_storage_options:
-                merged_storage_options.update(ns_storage_options)
-            self.uri = _resolve_table_location(uri, ns_location, table_id)
+            if table.storage_options:
+                merged_storage_options.update(table.storage_options)
+            self.uri = _resolve_table_location(uri, table.location, table_id)
+            self._managed_versioning = (
+                getattr(table, "managed_versioning", None) is True
+            )
         else:
             self.table_id = None
             self.uri = uri
@@ -281,10 +271,13 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
 
     @property
     def namespace_kwargs(self) -> dict[str, Any]:
-        """Namespace wiring for pylance credential refresh."""
-        return get_namespace_kwargs(
+        """Arguments for opening and publishing the driver's dataset."""
+        kwargs = get_namespace_kwargs(
             self._namespace_impl, self._namespace_properties, self.table_id
         )
+        if self._managed_versioning:
+            kwargs["namespace_client_managed_versioning"] = True
+        return kwargs
 
     @property
     def dataset_uri(self) -> str:
@@ -301,23 +294,25 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
     def supports_distributed_writes(self) -> bool:
         return True
 
+    def _open_dataset(self, version: Optional[int] = None) -> "LanceDataset":
+        from lance import LanceDataset
+
+        return LanceDataset(
+            self.dataset_uri,
+            version=version,
+            storage_options=self.storage_options,
+            base_store_params=self.base_store_params,
+            **self.namespace_kwargs,
+        )
+
     def on_write_start(self, schema: Optional[pa.Schema] = None) -> None:
         _check_import(self, module="lance", package="pylance")
-
-        import lance
-
-        if self.mode == "append":
-            base_store_params_kwargs: dict[str, Any] = {}
-            if self.base_store_params:
-                base_store_params_kwargs = {"base_store_params": self.base_store_params}
-            ds = lance.LanceDataset(
-                self.dataset_uri,
-                storage_options=self.storage_options,
-                **self.namespace_kwargs,
-                **base_store_params_kwargs,
-            )
+        if self.mode == "append" or self._stage_existing:
+            ds = self._open_dataset()
             self.read_version = ds.version
-            if self.schema is None:
+            if self._stage_existing:
+                self._overwrite_schema = ds.lance_schema
+            if self.mode == "append" and self.schema is None:
                 self.schema = ds.schema
 
     def on_write_complete(
@@ -354,19 +349,53 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
 
         fragments: list[FragmentMetadata] = []
         schema: Optional[pa.Schema] = None
+        planned_schema = (
+            self._overwrite_schema.to_pyarrow()
+            if self._overwrite_schema is not None
+            else None
+        )
+        staged_versions: set[int] = set()
+        read_version = self.read_version
         for batch in write_results:
-            for fragment_str, schema_str in batch:
-                fragment = pickle.loads(fragment_str)
+            for receipt in batch:
+                fragment = pickle.loads(receipt[0])
                 fragments.append(fragment)
-                schema = pickle.loads(schema_str)
+                schema = pickle.loads(receipt[1])
+                if planned_schema is not None and not planned_schema.equals(
+                    schema, check_metadata=True
+                ):
+                    raise ValueError(
+                        "Fragments for a managed overwrite must match the planned table schema."
+                    )
+                if len(receipt) == 3:
+                    staged_versions.add(receipt[2])
+        if staged_versions:
+            # Native conflict checks must cover the oldest staged version.
+            oldest = min(staged_versions)
+            read_version = oldest if read_version is None else min(read_version, oldest)
         # Check weather writer has fragments or not.
         # Skip commit when there are no fragments.
         if not schema:
             return
         op: Optional[lance.LanceOperation.BaseOperation] = None
         if self.mode in {"create", "overwrite"}:
+            if self._overwrite_schema is not None:
+                for version in staged_versions:
+                    if (
+                        version != self.read_version
+                        and self._open_dataset(version).lance_schema
+                        != self._overwrite_schema
+                    ):
+                        raise ValueError(
+                            "Staged fragments have different Lance field identities "
+                            "from the planned managed overwrite."
+                        )
+            # Fragments staged against a published table carry its Lance field
+            # IDs. Rebuilding them from Arrow would renumber surviving fields.
             op = lance.LanceOperation.Overwrite(
-                schema,
+                self._overwrite_schema
+                if self._overwrite_schema is not None
+                else schema,
                 fragments,
                 initial_bases=(
                     materialize_initial_bases(self.initial_bases)
@@ -383,7 +412,7 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
             lance.LanceDataset.commit(
                 self.dataset_uri,
                 op,
-                read_version=self.read_version,
+                read_version=read_version,
                 storage_options=self.storage_options,
                 enable_stable_row_ids=self.enable_stable_row_ids,
                 **self.namespace_kwargs,
@@ -553,7 +582,7 @@ class LanceDatasink(_BaseLanceDatasink):
         self,
         blocks: Iterable[Union[pa.Table, "pd.DataFrame"]],
         ctx: Any,
-    ) -> WriteReturn:
+    ) -> list[tuple[bytes, bytes]]:
         stream: FragmentStream | FragmentStreamFactory = blocks
         if self._retry_params.get("max_attempts", 1) > 1:
             # Retain the existing block objects, without copying their Arrow data.
@@ -582,6 +611,9 @@ class LanceDatasink(_BaseLanceDatasink):
             namespace_impl=self._namespace_impl,
             namespace_properties=self._namespace_properties,
             table_id=self.table_id,
+            managed_read_version=self.read_version
+            if self._managed_versioning
+            else None,
             retry_params=self._retry_params,
         )
         return [
@@ -595,6 +627,9 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
 
     This is used with `LanceFragmentWriter` to write large-than-memory data to
     lance file.
+
+    A managed table requires fragments staged with the same namespace and
+    table ID. Restage legacy two-column receipts before publishing to it.
     """
 
     @property
@@ -610,14 +645,40 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
         _ctx: Any,
     ) -> WriteReturn:
         """Passthrough the fragments to commit phase"""
-        v: WriteReturn = []
+        receipts: list[WriteReceipt] = []
         for block in blocks:
             # If block is empty, skip to get "fragment" and "schema" filed
             if len(block) == 0:
                 continue
 
-            for fragment, schema in zip(
-                block["fragment"].to_pylist(), block["schema"].to_pylist(), strict=False
-            ):
-                v.append((fragment, schema))
-        return v
+            if not isinstance(block, pa.Table):
+                block = pa.Table.from_pandas(block)
+            columns = ["fragment", "schema"]
+            if "_lance_managed_snapshot" in block.column_names:
+                columns.append("_lance_managed_snapshot")
+            for row in block.select(columns).to_pylist():
+                snapshot = row.get("_lance_managed_snapshot")
+                if not self._managed_versioning and (
+                    snapshot is None or snapshot["version"] == 0
+                ):
+                    receipts.append((row["fragment"], row["schema"]))
+                    continue
+                if snapshot is None:
+                    raise ValueError(
+                        "Missing managed table snapshot. Restage the fragments "
+                        "using LanceFragmentWriter with the same namespace and table ID."
+                    )
+                if (
+                    not self._managed_versioning
+                    or self.table_id != snapshot["table_id"]
+                    or normalize_table_location(self.dataset_uri) != snapshot["uri"]
+                ):
+                    raise ValueError(
+                        "Fragments were staged for a different managed table"
+                    )
+                if snapshot["version"] == 0 and self.read_version is not None:
+                    raise ValueError(
+                        "Fragments were staged before the managed table's first version"
+                    )
+                receipts.append((row["fragment"], row["schema"], snapshot["version"]))
+        return receipts
