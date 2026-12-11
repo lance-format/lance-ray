@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
-import importlib
 import os
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -170,37 +167,6 @@ def test_worker_failure_preserves_published_snapshot(tmp_path: Path) -> None:
     reopened = lance.dataset(uri)
     assert reopened.version == ds.version
     assert reopened.to_table()["id"].to_pylist() == list(range(12))
-
-
-@pytest.mark.parametrize("when", ["before_workers", "after_workers"])
-def test_delete_rejects_replaced_table(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
-) -> None:
-    path = tmp_path / "items"
-    original = lance.write_dataset(pa.table({"id": [1, 2]}), path)
-    module = importlib.import_module("lance_ray.delete")
-    get_pool = module.get_or_create_pool
-
-    def replace() -> None:
-        path.rename(tmp_path / "original")
-        replacement = lance.write_dataset(pa.table({"id": [10, 20]}), path)
-        assert replacement.version == original.version
-
-    @contextmanager
-    def during_dispatch(**kwargs: Any) -> Iterator[Any]:
-        if when == "before_workers":
-            replace()
-        with get_pool(**kwargs) as pool:
-            yield pool
-        if when == "after_workers":
-            replace()
-
-    monkeypatch.setattr(module, "get_or_create_pool", during_dispatch)
-    with pytest.raises(Exception, match="differs from the planned"):
-        lr.delete(str(path), predicate="id IN (2, 20)", num_workers=1)
-    replacement = lance.dataset(path)
-    assert replacement.version == 1
-    assert replacement.to_table()["id"].to_pylist() == [10, 20]
 
 
 @pytest.mark.parametrize("location", ["relative", "home", "literal_tilde"])

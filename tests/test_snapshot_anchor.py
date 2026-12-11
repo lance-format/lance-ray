@@ -44,38 +44,7 @@ def test_fragment_write_rejects_competing_create(tmp_path: Path) -> None:
     assert lance.dataset(path).version == 1 and _ids(path) == [2]
 
 
-def test_namespace_create_rechecks_location_before_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from unittest.mock import Mock
-
-    from lance_ray.datasink import LanceDatasink
-
-    props = {
-        "root": str(tmp_path),
-        "manifest_enabled": "true",
-        "table_version_tracking_enabled": "true",
-    }
-    sink = LanceDatasink(
-        namespace_impl="dir", namespace_properties=props, table_id=["items"]
-    )
-    sink.on_write_start()
-    staged = sink.write([pa.table({"id": [1]})], None)
-    replacement = tmp_path / "other"
-    lance.write_dataset(pa.table({"id": [2]}), replacement)
-    client = Mock()
-    client.describe_table.return_value.location = str(replacement)
-    monkeypatch.setattr(
-        LanceDatasink,
-        "namespace_kwargs",
-        {"namespace_client": client, "table_id": ["items"]},
-    )
-    with pytest.raises(RuntimeError, match="location changed"):
-        sink.on_write_complete([staged])
-    assert _ids(replacement) == [2]
-
-
-def test_materialized_fragments_reject_replacement(tmp_path: Path) -> None:
+def test_materialized_fragments_require_planned_version(tmp_path: Path) -> None:
     from lance_ray.datasink import LanceFragmentCommitter
     from lance_ray.fragment import LanceFragmentWriter
 
@@ -84,13 +53,12 @@ def test_materialized_fragments_reject_replacement(tmp_path: Path) -> None:
     staged = LanceFragmentWriter(str(path))(pa.table({"id": [2]})).select(
         ["fragment", "schema"]
     )
-    path.rename(tmp_path / "original")
-    lance.write_dataset(pa.table({"id": [3]}), path)
+    lance.write_dataset(pa.table({"id": [3]}), path, mode="append")
     sink = LanceFragmentCommitter(str(path), mode="append")
     sink.on_write_start()
     with pytest.raises(ValueError, match="different destination snapshot"):
         sink.write([staged], None)
-    assert lance.dataset(path).version == 1 and _ids(path) == [3]
+    assert lance.dataset(path).version == 2 and _ids(path) == [1, 3]
 
 
 def test_materialized_fragments_require_the_planned_base_locations(
@@ -127,6 +95,24 @@ def test_materialized_fragments_require_the_planned_base_locations(
     sink.on_write_start()
     sink.on_write_complete([sink.write([staged], None)])
     assert lance.dataset(path).version == 1 and _ids(path) == [11]
+
+
+def test_fragment_target_distinguishes_branches_at_the_same_version(
+    tmp_path: Path,
+) -> None:
+    from lance_ray.utils import fragment_target_id
+
+    uri = str(tmp_path / "items")
+    main = lance.write_dataset(pa.table({"id": [1]}), uri)
+    branch = main.create_branch("feature")
+    assert main.version == branch.version
+
+    def target(ds: lance.LanceDataset) -> bytes:
+        return fragment_target_id(
+            uri, DatasetAnchor.from_dataset(ds), "append", None, None, None
+        )
+
+    assert target(main) != target(branch)
 
 
 def test_fragment_target_distinguishes_storage_endpoints() -> None:
@@ -305,36 +291,22 @@ def test_fragment_overwrite_uses_replacement_field_ids(tmp_path: Path) -> None:
     assert lance.dataset(path).to_table().to_pylist() == [{"b": 11}]
 
 
-def test_snapshot_comparison_preserves_metadata_tables(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from lance_ray._snapshot import _manifest_type
-
-    metadata: dict[str | bytes, str | bytes] = {f"k{i}": str(i) for i in range(12)}
-    schema = pa.schema(
-        [pa.field("id", pa.int64(), metadata=metadata)], metadata=metadata
-    )
+def test_lazy_read_keeps_branch_and_version_when_tag_moves(tmp_path: Path) -> None:
     path = tmp_path / "items"
-    data = pa.Table.from_arrays([pa.array([1, 2])], schema=schema)
-    dataset = lance.write_dataset(data, path, max_rows_per_file=1)
-
-    def unreadable(*args: Any) -> None:
-        raise ValueError("Unsupported historical transaction")
-
-    monkeypatch.setattr(lance.LanceDataset, "read_transaction", unreadable)
-    anchor = DatasetAnchor.from_dataset(dataset)
-    for _ in range(3):
-        assert anchor.open().to_table().equals(data, check_metadata=True)
-    # A view can retain the same timestamp and transaction but different fragments.
-    changed = _manifest_type().FromString(dataset._ds.serialized_manifest())
-    del changed.fragments[0]
-    view = lance.LanceDataset(
-        str(path),
-        version=dataset.version,
-        serialized_manifest=changed.SerializeToString(),
+    _ten_rows(path)
+    main = lance.dataset(path)
+    branch = main.create_branch("feature")
+    branch.delete("id = 1")
+    main.delete("id = 0")
+    assert main.version == branch.version
+    main.tags.create("selected", ("feature", branch.version))
+    planned = lr.read_lance(
+        str(path), dataset_options={"version": "selected"}, override_num_blocks=2
     )
-    with pytest.raises(RuntimeError, match="differs from the planned"):
-        anchor._check_snapshot(view)
+    main.tags.update("selected", main.version)
+    branch.delete("id = 2")
+
+    assert sorted(planned.to_pandas()["id"].tolist()) == [0, 2, 3, 4, 5, 6, 7, 8, 9]
 
 
 def test_merge_columns_from_conflict_does_not_resurrect_deleted_rows(
@@ -562,6 +534,38 @@ def test_managed_branch_shares_snapshot_with_worker(
         {"id": 2, "label": "b"},
         {"id": 3, "label": "c"},
     ]
+
+
+def test_custom_managed_namespace_must_resolve_the_planned_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lance.namespace import DirectoryNamespace
+
+    class CustomNamespace(DirectoryNamespace):
+        def describe_table_version(self, request: Any) -> Any:
+            params = request.model_dump()
+            if params.get("branch") == "dev" and params.get("version") == 1:
+                params["version"] = 2
+            return super().describe_table_version(params)
+
+    props = {"root": str(tmp_path), "table_version_tracking_enabled": "true"}
+    tid = ["t"]
+    root = lance.write_dataset(
+        pa.table({"id": [1, 2]}),
+        namespace_client=DirectoryNamespace(**props),
+        table_id=tid,
+    )
+    branch = root.create_branch("dev")
+    planned = root.checkout_version(("dev", branch.version))
+    branch.delete("id = 1")
+    client = CustomNamespace(**props)  # type: ignore[no-untyped-call]
+    ds = lance.dataset(namespace_client=client, table_id=tid)
+    with pytest.raises(ValueError, match="namespace_impl"):
+        DatasetAnchor.from_dataset(ds)
+    monkeypatch.setattr("lance_ray.utils.get_or_create_namespace", lambda *args: client)
+    anchor = DatasetAnchor.from_dataset(planned, "custom", props, tid)
+    with pytest.raises(RuntimeError, match="returned version 2.*expected 1"):
+        anchor.open()
 
 
 def test_search_keeps_snapshot_when_caller_mutates_handle(

@@ -10,8 +10,6 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
 from urllib.parse import unquote, urlparse, urlsplit
 
-from ._snapshot import manifest_digest
-
 if TYPE_CHECKING:
     import lance
     from lance_namespace import LanceNamespace
@@ -47,27 +45,6 @@ def _normalize_location(location: str) -> str:
         return location.rstrip("/")
     path = unquote(parsed.path) if parsed.scheme else location
     return os.path.normpath(path)
-
-
-def namespace_manages_versions(
-    client: "LanceNamespace",
-    table_id: list[str],
-    expected_uri: Optional[str],
-    *,
-    declared: bool = False,
-) -> bool:
-    from lance_namespace import DescribeTableRequest
-
-    info = client.describe_table(
-        DescribeTableRequest(id=table_id, check_declared=declared)
-    )
-    if (
-        expected_uri is None
-        or info.location is None
-        or _normalize_location(info.location) != _normalize_location(expected_uri)
-    ):
-        raise RuntimeError("Table location changed since snapshot planning")
-    return info.managed_versioning is True
 
 
 def find_write_dataset(uri: str, **options: Any) -> Optional["lance.LanceDataset"]:
@@ -435,7 +412,7 @@ def open_dataset(
 
 @dataclass(frozen=True)
 class DatasetAnchor:
-    """Serializable worker open for the exact snapshot selected by the driver."""
+    """Open the branch and version selected by the driver on each worker."""
 
     uri: str = field(repr=False)
     version: int
@@ -445,8 +422,6 @@ class DatasetAnchor:
     table_id: Optional[list[str]] = field(default=None, repr=False)
 
     managed_branch: Optional[tuple[str, str]] = field(default=None, repr=False)
-    manifest_digest: bytes = field(default=b"", repr=False)
-    namespace_root: Optional[str] = field(default=None, repr=False)
     relative_base_cwd: Optional[str] = field(default=None, repr=False)
 
     @classmethod
@@ -483,11 +458,10 @@ class DatasetAnchor:
         uri = _absolute_uri(ds._ds._reconfigure().uri)
         managed = ds._namespace_client_managed_versioning
         managed_branch = None
-        root_uri = uri
-        if ds._namespace_client is not None and "/tree/" in uri.replace("\\", "/"):
+        if managed and "/tree/" in uri.replace("\\", "/"):
             root = ds.checkout_version((None, None))
             root_uri = _absolute_uri(root._ds._reconfigure().uri)
-            if managed and root_uri != uri:
+            if root_uri != uri:
                 # Managed branch lookups use the table root and branch name.
                 root_path = urlsplit(root_uri.replace("\\", "/")).path.rstrip("/")
                 path = urlsplit(uri.replace("\\", "/")).path
@@ -498,7 +472,16 @@ class DatasetAnchor:
                     )
                 managed_branch = (root_uri, path[len(prefix) :])
         raw_client = ds._namespace_client is not None and not reconnect
-        anchor = cls(
+        if raw_client and managed:
+            from lance.namespace import DirectoryNamespace
+
+            # Only the built-in directory namespace resolves versions at the branch URI.
+            if type(ds._namespace_client) is not DirectoryNamespace:
+                raise ValueError(
+                    "Pass namespace_impl, namespace_properties and table_id "
+                    "to read this managed snapshot on workers"
+                )
+        return cls(
             uri=uri,
             version=ds.version,
             options=deepcopy(
@@ -517,10 +500,6 @@ class DatasetAnchor:
             namespace_properties=deepcopy(namespace_properties),
             table_id=deepcopy(table_id),
             managed_branch=managed_branch,
-            namespace_root=_normalize_location(root_uri)
-            if ds._namespace_client is not None
-            else None,
-            manifest_digest=manifest_digest(ds._ds.serialized_manifest()),
             relative_base_cwd=os.getcwd()
             if any(
                 not urlsplit(b.path).scheme and not os.path.isabs(b.path)
@@ -528,34 +507,16 @@ class DatasetAnchor:
             )
             else None,
         )
-        if raw_client and managed:
-            # Native namespace clients cannot be pickled. Preserve storage-only
-            # reads where the canonical manifest is independently accessible.
-            try:
-                anchor.open()
-            except (OSError, ValueError, RuntimeError) as exc:
-                raise ValueError(
-                    "Pass namespace_impl, namespace_properties and table_id "
-                    "to read this managed snapshot on workers"
-                ) from exc
-        return anchor
-
-    def _check_snapshot(self, ds: "lance.LanceDataset") -> None:
-        if self.relative_base_cwd is not None and os.getcwd() != self.relative_base_cwd:
-            raise RuntimeError(
-                "The planned snapshot has a relative base in a different working directory"
-            )
-        if manifest_digest(ds._ds.serialized_manifest()) == self.manifest_digest:
-            return
-        raise RuntimeError(
-            "The independently opened snapshot differs from the planned one"
-        )
 
     def open(
         self, driver: Optional["lance.LanceDataset"] = None
     ) -> "lance.LanceDataset":
         import lance
 
+        if self.relative_base_cwd is not None and os.getcwd() != self.relative_base_cwd:
+            raise RuntimeError(
+                "The planned snapshot has a relative base in a different working directory"
+            )
         options = {
             **self.options,
             **get_namespace_kwargs(
@@ -568,24 +529,19 @@ class DatasetAnchor:
                 table_id=driver._table_id,
                 namespace_client_managed_versioning=driver._namespace_client_managed_versioning,
             )
-        client = options.get("namespace_client")
-        if client is not None and (
-            namespace_manages_versions(client, options["table_id"], self.namespace_root)
-            != options["namespace_client_managed_versioning"]
-        ):
-            raise RuntimeError(
-                "Namespace version management changed since snapshot planning"
-            )
         if self.managed_branch is not None and options.get(
             "namespace_client_managed_versioning"
         ):
             root_uri, branch = self.managed_branch
             root = lance.LanceDataset(root_uri, **options)
             selected = root.checkout_version((branch, self.version))
-        else:
-            selected = lance.LanceDataset(self.uri, version=self.version, **options)
-        self._check_snapshot(selected)
-        return selected
+            if selected.version != self.version:
+                raise RuntimeError(
+                    f"Namespace returned version {selected.version} for "
+                    f"branch {branch!r}, expected {self.version}"
+                )
+            return selected
+        return lance.LanceDataset(self.uri, version=self.version, **options)
 
 
 def share_anchor(anchor: DatasetAnchor) -> Any:
@@ -667,7 +623,7 @@ def fragment_target_id(
     key = (
         _normalize_location(_absolute_uri(uri)),
         mode if anchor else "create",
-        (anchor.version, anchor.manifest_digest.hex()) if anchor else None,
+        (_normalize_location(anchor.uri), anchor.version) if anchor else None,
         sorted(
             (
                 base_id,

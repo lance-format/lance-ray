@@ -37,7 +37,6 @@ from .utils import (
     get_namespace_kwargs,
     get_or_create_namespace,
     materialize_initial_bases,
-    namespace_manages_versions,
     normalize_initial_bases,
 )
 
@@ -306,12 +305,10 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
 
         namespace_kwargs = self.namespace_kwargs
         if self.table_id is not None:
-            self._managed_versioning = namespace_manages_versions(
-                namespace_kwargs["namespace_client"],
-                self.table_id,
-                self.dataset_uri,
-                declared=True,
+            info = namespace_kwargs["namespace_client"].describe_table(
+                DescribeTableRequest(id=self.table_id, check_declared=True)
             )
+            self._managed_versioning = info.managed_versioning is True
         if self._declared:
             return
         ds = find_write_dataset(
@@ -401,22 +398,6 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
             op = lance.LanceOperation.Append(fragments)
         target = self._anchor.open() if self._anchor is not None else None
         commit_kwargs = self.namespace_kwargs
-        if (
-            target is None
-            and self.table_id is not None
-            and (
-                namespace_manages_versions(
-                    commit_kwargs["namespace_client"],
-                    self.table_id,
-                    self.dataset_uri,
-                    declared=True,
-                )
-                != self._managed_versioning
-            )
-        ):
-            raise RuntimeError(
-                "Namespace version management changed since write planning"
-            )
         if self.mode != "append":
             commit_kwargs["max_retries"] = 0
         return lance.LanceDataset.commit(

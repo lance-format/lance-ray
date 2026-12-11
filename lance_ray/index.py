@@ -751,7 +751,6 @@ def create_scalar_index(
         name,
     )
 
-    anchor.open(dataset)
     updated_dataset = dataset.commit_existing_index_segments(
         index_name=name,
         column=column,
@@ -1538,7 +1537,6 @@ def create_index(
     if not successful_results:
         raise RuntimeError("No successful vector index creation results found")
 
-    anchor.open(dataset_obj)
     updated_dataset = dataset_obj.commit_existing_index_segments(
         index_name=name,
         column=column,

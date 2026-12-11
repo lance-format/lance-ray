@@ -25,7 +25,6 @@ classifiers = [
 dependencies = [
     "ray[data]>=2.41.0",
     "pylance>=15.0.0",
-    "protobuf>=3.20.3",
     "lance-namespace",
     "packaging",
     "pyarrow>=17.0.0",

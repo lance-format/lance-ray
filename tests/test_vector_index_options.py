@@ -809,7 +809,6 @@ def test_fragment_handlers_pass_block_size_to_dataset_load(
         return fake_dataset
 
     monkeypatch.setattr(lance, "LanceDataset", open_worker)
-    monkeypatch.setattr(DatasetAnchor, "_check_snapshot", lambda self, ds: None)
 
     scalar_handler = index_mod._handle_scalar_segment_index(
         anchor_ref=DatasetAnchor("memory://fragments", 3, {"block_size": 4096}),
