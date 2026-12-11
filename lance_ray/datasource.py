@@ -123,8 +123,7 @@ class LanceDatasource(Datasource):
         self._fragments: Optional[list[lance.LanceFragment]] = None
 
     def __getstate__(self) -> dict[str, Any]:
-        # Ray may plan read tasks in another process. Rebuild local handles
-        # there from the same snapshot, including the namespace credential provider.
+        # Ray can plan reads in another process, where native handles must be reopened.
         return {**self.__dict__, "_lance_ds": None, "_fragments": None}
 
     @property

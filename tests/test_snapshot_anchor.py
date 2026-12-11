@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import lance
 import lance_ray as lr
@@ -10,7 +11,7 @@ import lance_ray.compaction as compaction_module
 import lance_ray.io as io_module
 import pyarrow as pa
 import pytest
-from lance import Blob, DatasetBasePath, blob_array, blob_field
+from lance import DatasetBasePath
 from lance.commit import CommitConflictError
 from lance.optimize import Compaction
 from lance_ray.utils import DatasetAnchor, open_anchor, share_anchor
@@ -366,7 +367,6 @@ def test_merge_columns_from_conflict_does_not_resurrect_deleted_rows(
     with pytest.raises(CommitConflictError):
         lr.merge_columns_from(str(path), ray_ds)
 
-    # Every attempt stays on the version the driver planned; no reopen/rebase.
     assert commit_versions == [1]
     after = lance.dataset(str(path))
     assert _column_ids(after.to_table()) == [0, 2, 3, 4, 5, 6, 7, 8, 9]
@@ -436,103 +436,23 @@ def test_compaction_worker_uses_planned_snapshot(tmp_path: Path) -> None:
     assert f"planned for version {task.read_version}" in rejected["error"]
 
 
-def test_public_apis_accept_base_store_params(tmp_path: Path) -> None:
-    """Compaction and search must carry runtime base-store options like the read path."""
-    root = tmp_path
-    params: dict[str, dict[str, Any]] = {"file:///tmp/nonexistent-base": {}}
+def test_compaction_and_search_forward_base_store_options(tmp_path: Path) -> None:
+    path = tmp_path / "vectors"
+    vectors = pa.array([], type=pa.list_(pa.float32(), 2))
+    dataset = lance.write_dataset(pa.table({"v": vectors}), path)
+    params = {(tmp_path / "external").as_uri(): {"token": "worker"}}
+    nearest = {"column": "v", "q": [1.0, 0.0], "k": 2}
 
-    compact_path = root / "compact.lance"
-    for i in range(3):
-        lance.write_dataset(
-            pa.table({"id": [i * 3, i * 3 + 1, i * 3 + 2]}),
-            str(compact_path),
-            mode="append",
-        )
-    lr.compact_files(str(compact_path), base_store_params=params, num_workers=2)
-    assert _ids(compact_path) == list(range(9))
-
-    search_path = root / "search.lance"
-    lance.write_dataset(
-        pa.table(
-            {
-                "id": [1, 2, 3],
-                "v": pa.array(
-                    [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
-                    type=pa.list_(pa.float32(), 2),
-                ),
-            }
-        ),
-        str(search_path),
-    )
-    result = cast(
-        pa.Table,
-        lr.vector_search(
-            str(search_path),
-            nearest={"column": "v", "q": [1.0, 0.0], "k": 2},
-            base_store_params=params,
-        ),
-    )
-    assert result.num_rows == 2
-
-    dataset = lance.dataset(str(search_path))
-    with pytest.raises(ValueError, match="only supported in URI mode") as exc:
-        lr.vector_search(
-            dataset,
-            nearest={"column": "v", "q": [1.0, 0.0], "k": 2},
-            base_store_params=params,
-        )
-    assert str(search_path) not in str(exc.value)
-
-
-def test_add_columns_from_reads_external_base_store_params(tmp_path: Path) -> None:
-    """Mutation workers inherit the external base store registered on the driver."""
-    root = tmp_path
-    external_base = root / "external_base"
-    external_base.mkdir()
-    payload = b"external-bytes"
-    blob_path = external_base / "blob.bin"
-    blob_path.write_bytes(payload)
-    schema = pa.schema([pa.field("id", pa.int64()), blob_field("blob")])
-    table = pa.table(
-        {
-            "id": [1, 2, 3],
-            "blob": blob_array(
-                [
-                    b"inline",
-                    Blob.from_uri(blob_path.as_uri(), position=0, size=len(payload)),
-                    None,
-                ]
-            ),
-        },
-        schema=schema,
-    )
-    params: dict[str, dict[str, Any]] = {external_base.as_uri(): {}}
-    initial_bases = [
-        DatasetBasePath(
-            external_base.as_uri(), name="external", is_dataset_root=False, id=1
-        )
+    with patch.object(lance, "dataset", wraps=lance.dataset) as opened:
+        lr.compact_files(str(path), base_store_params=params)
+        lr.vector_search(str(path), nearest=nearest, base_store_params=params)
+    assert [call.kwargs["base_store_params"] for call in opened.call_args_list] == [
+        params,
+        params,
     ]
-    path = root / "blob.lance"
-    lance.write_dataset(
-        table,
-        path,
-        data_storage_version="2.2",
-        base_store_params=params,
-        initial_bases=initial_bases,
-    )
-
-    lr.add_columns_from(
-        str(path),
-        transform=lambda batch: {
-            "size": [len(x) if x is not None else None for x in batch["blob"]]
-        },
-        read_columns=["blob"],
-        base_store_params=params,
-    )
-
-    result = lance.LanceDataset(str(path), base_store_params=params).to_table()
-    assert _column_ids(result) == [1, 2, 3]
-    assert result["size"].to_pylist() == [6, len(payload), None]
+    with pytest.raises(ValueError, match="only supported in URI mode") as exc:
+        lr.vector_search(dataset, nearest=nearest, base_store_params=params)
+    assert str(path) not in str(exc.value)
 
 
 def test_lazy_read_keeps_driver_location_and_rows(

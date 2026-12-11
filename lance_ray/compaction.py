@@ -37,8 +37,6 @@ def _handle_compaction_task(
             Dictionary with status and result information
         """
         try:
-            # The plan was built on the driver's snapshot; refuse a task that
-            # belongs to a different version instead of silently rewriting it.
             dataset = open_anchor(anchor_ref)
             if task.read_version != dataset.version:
                 raise ValueError(
@@ -141,7 +139,6 @@ def compact_files(
         num_workers = compaction_plan.num_tasks()
         logger.info(f"Adjusted num_workers to {num_workers} to match task count")
 
-    # Capture the snapshot before allocating worker processes.
     anchor = DatasetAnchor.from_dataset(
         dataset, namespace_impl, namespace_properties, table_id
     )

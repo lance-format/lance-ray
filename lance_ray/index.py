@@ -358,16 +358,6 @@ _ScalarIndexType: TypeAlias = Literal[
     "RTREE",
 ]
 _SCALAR_INDEX_TYPES = get_args(_ScalarIndexType)
-# PyLance 15 also builds these IndexConfig forms through the segment API.
-_SCALAR_SEGMENT_INDEX_TYPES = frozenset((*_SCALAR_INDEX_TYPES, "FM", "MINHASHLSH"))
-
-
-def _scalar_index_type_name(index_type: str | IndexConfig) -> str | None:
-    if isinstance(index_type, str):
-        return index_type.upper()
-    if isinstance(index_type, IndexConfig):
-        return index_type.index_type.upper()
-    return None
 
 
 def _handle_scalar_segment_index(
@@ -403,19 +393,14 @@ def _handle_scalar_segment_index(
                 fragment_ids,
             )
 
-            if (
-                isinstance(index_type, IndexConfig)
-                and _scalar_index_type_name(index_type)
-                not in _SCALAR_SEGMENT_INDEX_TYPES
-            ):
-                # PyLance 15 routes custom IndexConfig through the vector path in
-                # create_index_uncommitted. Keep the typed segment returned by
-                # the native scalar call, which create_scalar_index discards.
+            if isinstance(
+                index_type, IndexConfig
+            ) and not LanceDataset._is_segment_native_scalar_index_type(index_type):
+                # PyLance 15's public segment API treats custom scalar plugins as vector indexes.
                 options = {**kwargs, "fragment_ids": fragment_ids}
                 field, kind, _ = dataset._prepare_scalar_index_request(
                     column, index_type, options
                 )
-                # The PyLance 15 stub omits the native train parameter.
                 stage = cast(Callable[..., Index], dataset._ds.create_index)
                 segment_index = stage(
                     [field],
@@ -499,8 +484,6 @@ def _open_index_dataset(
     dataset = copy(uri)
     if not storage_options or storage_options == dataset.initial_storage_options:
         return dataset
-    # An explicit access override must reach staging and publication together.
-    # Verify the independently opened manifest before trusting another backend.
     anchor = DatasetAnchor.from_dataset(
         dataset,
         namespace_impl,
@@ -595,9 +578,6 @@ def create_scalar_index(
             "pip install --upgrade pylance"
         ) from err
 
-    index_id = str(uuid.uuid4())
-    logger.info("Starting distributed scalar index build with ID: %s", index_id)
-
     # Match the vector index entrypoint: URI / namespace mode is selected by
     # the input value; every other value is treated as a dataset object.
     if isinstance(uri, str | type(None)):
@@ -617,7 +597,6 @@ def create_scalar_index(
                 "Index type must be one of "
                 f"{list(_SCALAR_INDEX_TYPES)}, not '{index_type}'"
             )
-
     elif not isinstance(index_type, IndexConfig):
         raise ValueError(
             "index_type must be a string literal or IndexConfig object, got "

@@ -847,7 +847,7 @@ def test_vector_fragment_handler_resolves_shared_artifact_refs(
         def __init__(self, value: Any) -> None:
             self.value = value
 
-    fake_dataset = _mock_index_dataset(monkeypatch)
+    fake_dataset = _FakeDataset()
     captured: dict[str, Any] = {"gets": []}
 
     def fake_get(ref: Any) -> Any:
@@ -858,8 +858,6 @@ def test_vector_fragment_handler_resolves_shared_artifact_refs(
     # ``_load_index_module_with_stubs``, so patch it rather than the real one.
     monkeypatch.setattr(index_mod.ray, "ObjectRef", FakeObjectRef, raising=False)  # type: ignore[attr-defined]
     monkeypatch.setattr(index_mod.ray, "get", fake_get, raising=False)  # type: ignore[attr-defined]
-    monkeypatch.setattr(index_mod, "open_dataset", lambda *args, **kwargs: fake_dataset)
-
     ivf_ref = FakeObjectRef("ivf_centroids")
     pq_ref = FakeObjectRef("pq_codebook")
     vector_handler = index_mod._handle_vector_fragment_index(
@@ -934,8 +932,7 @@ def test_vector_fragment_handler_pins_lance_cpu_threads(
     monkeypatch.setenv("LANCE_CPU_THREADS", "unset")
     monkeypatch.delenv("LANCE_CPU_THREADS")
     _fake_runtime_context(monkeypatch, {"CPU": 16.0})
-    fake_dataset = _mock_index_dataset(monkeypatch)
-    monkeypatch.setattr(index_mod, "open_dataset", lambda *args, **kwargs: fake_dataset)
+    fake_dataset = _FakeDataset()
 
     handler = index_mod._handle_vector_fragment_index(
         anchor_ref=SimpleNamespace(open=lambda: fake_dataset),

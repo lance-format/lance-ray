@@ -444,7 +444,6 @@ class DatasetAnchor:
     namespace_properties: Optional[dict[str, str]] = field(default=None, repr=False)
     table_id: Optional[list[str]] = field(default=None, repr=False)
 
-    # PyLance 15 needs the table root to route managed manifest lookups to a branch.
     managed_branch: Optional[tuple[str, str]] = field(default=None, repr=False)
     manifest_digest: bytes = field(default=b"", repr=False)
     namespace_root: Optional[str] = field(default=None, repr=False)
@@ -489,7 +488,7 @@ class DatasetAnchor:
             root = ds.checkout_version((None, None))
             root_uri = _absolute_uri(root._ds._reconfigure().uri)
             if managed and root_uri != uri:
-                # Lance stores a branch at <root>/tree/<branch>, before any URI query.
+                # Managed branch lookups use the table root and branch name.
                 root_path = urlsplit(root_uri.replace("\\", "/")).path.rstrip("/")
                 path = urlsplit(uri.replace("\\", "/")).path
                 prefix = root_path + "/tree/"
