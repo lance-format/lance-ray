@@ -1,10 +1,12 @@
 import os
 import sys
 from collections.abc import Iterable, Sequence
+from copy import copy
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
 
 if TYPE_CHECKING:
+    from lance.dataset import LanceDataset
     from lance_namespace import LanceNamespace
 
 T = TypeVar("T")
@@ -13,6 +15,13 @@ T = TypeVar("T")
 _NAMESPACE_CACHE_SIZE = int(os.environ.get("LANCE_RAY_NAMESPACE_CACHE_SIZE", "16"))
 
 _PYLANCE_5 = (5, 0, 0)
+
+
+def with_resolved_uri(dataset: "LanceDataset") -> "LanceDataset":
+    # PyLance 15 pickles the input URI even when a tag checked out another branch.
+    resolved = copy(dataset)
+    resolved._uri = resolved._ds._reconfigure().uri
+    return resolved
 
 
 def normalize_initial_bases(

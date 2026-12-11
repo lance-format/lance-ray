@@ -159,6 +159,7 @@ class _FakeFragment:
 
 class _FakeDataset:
     uri = "memory://fake"
+    _ds = SimpleNamespace(_reconfigure=lambda: SimpleNamespace(uri="memory://fake"))
     schema = _FakeSchema()
     lance_schema = _FakeLanceSchema()
     version = 1
@@ -654,6 +655,8 @@ def test_create_scalar_index_uses_segment_path(
 
     assert updated_dataset is fake_dataset
     assert [load["block_size"] for load in captured["loads"]] == [4096, 4096]
+    assert captured["loads"][-1]["version"] == fake_dataset.version
+    assert captured["fragment_handler_kwargs"]["read_version"] == fake_dataset.version
     assert captured["fragment_handler_kwargs"]["index_type"] == index_type
     assert captured["fragment_handler_kwargs"]["block_size"] == 4096
     assert fake_dataset.commit_kwargs["segments"] == ["segment"]
@@ -766,6 +769,8 @@ def test_create_index_passes_block_size_to_loads_and_handler(
 
     assert updated_dataset is fake_dataset
     assert [load["block_size"] for load in captured["loads"]] == [8192, 8192]
+    assert captured["loads"][-1]["version"] == fake_dataset.version
+    assert captured["fragment_handler_kwargs"]["read_version"] == fake_dataset.version
     assert captured["fragment_handler_kwargs"]["block_size"] == 8192
     assert captured["put_artifacts"] == ("ivf_centroids", "pq_codebook")
     assert fake_dataset.commit_kwargs["segments"] == ["segment"]
@@ -787,6 +792,7 @@ def test_fragment_handlers_pass_block_size_to_dataset_load(
 
     scalar_handler = index_mod._handle_fragment_index(
         dataset_uri="memory://fake",
+        read_version=7,
         column="value",
         index_type="LABEL_LIST",
         name="value_idx",
@@ -797,6 +803,7 @@ def test_fragment_handlers_pass_block_size_to_dataset_load(
     )
     vector_handler = index_mod._handle_vector_fragment_index(
         dataset_uri="memory://fake",
+        read_version=8,
         column="vector",
         index_type="IVF_PQ",
         name="vector_idx",
@@ -813,6 +820,7 @@ def test_fragment_handlers_pass_block_size_to_dataset_load(
     assert scalar_handler([0])["status"] == "success"
     assert vector_handler([0])["status"] == "success"
     assert [load["block_size"] for load in captured["loads"]] == [4096, 8192]
+    assert [load["version"] for load in captured["loads"]] == [7, 8]
 
 
 def test_vector_fragment_handler_resolves_shared_artifact_refs(
@@ -841,6 +849,7 @@ def test_vector_fragment_handler_resolves_shared_artifact_refs(
     pq_ref = FakeObjectRef("pq_codebook")
     vector_handler = index_mod._handle_vector_fragment_index(
         dataset_uri="memory://fake",
+        read_version=1,
         column="vector",
         index_type="IVF_PQ",
         name="vector_idx",
@@ -916,6 +925,7 @@ def test_vector_fragment_handler_pins_lance_cpu_threads(
 
     handler = index_mod._handle_vector_fragment_index(
         dataset_uri="memory://fake",
+        read_version=1,
         column="vector",
         index_type="IVF_FLAT",
         name="vector_idx",
@@ -965,7 +975,11 @@ def test_create_index_trains_on_ray_worker_when_requested(
     )
 
     assert captured["task_options"] == {"num_gpus": 1, "num_cpus": 8}
-    assert captured["task_args"][0] == (fake_dataset,)
+    (training_dataset,) = captured["task_args"][0]
+    assert (training_dataset.uri, training_dataset.version) == (
+        fake_dataset.uri,
+        fake_dataset.version,
+    )
     assert captured["train_ivf"]["accelerator"] == "cuda"
     assert "accelerator" not in fake_dataset.vector_index_kwargs
     assert fake_dataset.commit_kwargs["segments"] == ["segment"]

@@ -17,6 +17,7 @@ from .utils import (
     array_split,
     get_namespace_kwargs,
     get_or_create_namespace,
+    with_resolved_uri,
 )
 
 if TYPE_CHECKING:
@@ -125,6 +126,8 @@ class LanceDatasource(Datasource):
                 **dataset_options,
                 **base_store_params_kwargs,
             )
+            if isinstance(dataset_options.get("version"), str):
+                self._lance_ds = with_resolved_uri(self._lance_ds)
         return self._lance_ds
 
     @property

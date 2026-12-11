@@ -2089,8 +2089,11 @@ def test_build_distributed_vector_index_trains_on_ray_task(tmp_path: Path) -> No
         tmp_path, num_fragments=4, rows_per_fragment=1024, dim=128
     )
 
+    main = lance.dataset(dataset_uri)
+    branch = main.create_branch("training")
+    selected = main.checkout_version(("training", branch.version))
     updated_dataset = lr.create_index(
-        uri=dataset_uri,
+        uri=selected,
         column="vector",
         index_type="IVF_PQ",
         name="idx_remote_training",
@@ -2105,6 +2108,7 @@ def test_build_distributed_vector_index_trains_on_ray_task(tmp_path: Path) -> No
 
     indices = {idx.name: idx for idx in updated_dataset.describe_indices()}
     assert indices["idx_remote_training"].index_type == "IVF_PQ"
+    assert lance.dataset(main.uri).describe_indices() == []
 
     q = [random.gauss(0, 1) for _ in range(128)]
     result = updated_dataset.to_table(nearest={"column": "vector", "q": q, "k": 5})

@@ -31,6 +31,7 @@ from .utils import (
     has_namespace_params,
     resolve_namespace_table,
     validate_uri_or_namespace,
+    with_resolved_uri,
 )
 
 logger = logging.getLogger(__name__)
@@ -384,6 +385,7 @@ def _scalar_index_type_name(index_type: str | IndexConfig) -> str | None:
 
 def _handle_scalar_segment_index(
     dataset_uri: str,
+    read_version: int,
     column: str,
     index_type: _ScalarIndexType | IndexConfig,
     name: str,
@@ -412,6 +414,7 @@ def _handle_scalar_segment_index(
             )
             dataset = LanceDataset(
                 dataset_uri,
+                version=read_version,
                 **_dataset_load_kwargs(storage_options, namespace_kwargs, block_size),
             )
 
@@ -465,6 +468,7 @@ def _handle_scalar_segment_index(
 
 def _handle_fragment_index(
     dataset_uri: str,
+    read_version: int,
     column: str,
     index_type: _ScalarIndexType | IndexConfig,
     name: str,
@@ -500,6 +504,7 @@ def _handle_fragment_index(
             # Load dataset
             dataset = LanceDataset(
                 dataset_uri,
+                version=read_version,
                 **_dataset_load_kwargs(storage_options, namespace_kwargs, block_size),
             )
 
@@ -702,7 +707,7 @@ def create_scalar_index(
             ),
         )
     else:
-        dataset = uri
+        dataset = with_resolved_uri(uri)
         dataset_uri = dataset.uri
         merged_storage_options = (
             storage_options or getattr(dataset, "_storage_options", None) or {}
@@ -780,13 +785,8 @@ def create_scalar_index(
             # Lance 4.0.0: fragment_ids + replace=True may hit an unimplemented path.
             # Keep the existing driver-side replacement behavior for the legacy workflow.
             dataset.drop_index(name)
-            dataset = LanceDataset(
-                dataset_uri,
-                **_dataset_load_kwargs(
-                    merged_storage_options, namespace_kwargs, block_size
-                ),
-            )
 
+    read_version = dataset.version
     fragments = dataset.get_fragments()
     if not fragments:
         raise ValueError("Dataset contains no fragments")
@@ -827,6 +827,7 @@ def create_scalar_index(
         if use_segment_workflow:
             return _handle_scalar_segment_index(
                 dataset_uri=dataset_uri,
+                read_version=read_version,
                 column=column,
                 index_type=index_type,
                 name=name,
@@ -842,6 +843,7 @@ def create_scalar_index(
 
         return _handle_fragment_index(
             dataset_uri=dataset_uri,
+            read_version=read_version,
             column=column,
             index_type=index_type,
             name=name,
@@ -877,9 +879,9 @@ def create_scalar_index(
         error_messages = [r["error"] for r in failed_results]
         raise RuntimeError(f"Index building failed: {'; '.join(error_messages)}")
 
-    # Reload dataset to get the latest state after fragment index creation
     dataset = LanceDataset(
         dataset_uri,
+        version=read_version,
         **_dataset_load_kwargs(merged_storage_options, namespace_kwargs, block_size),
     )
 
@@ -1296,6 +1298,7 @@ def _pin_lance_cpu_threads() -> None:
 
 def _handle_vector_fragment_index(
     dataset_uri: str,
+    read_version: int,
     column: str,
     index_type: str,
     name: str,
@@ -1331,6 +1334,7 @@ def _handle_vector_fragment_index(
             )
             dataset = LanceDataset(
                 dataset_uri,
+                version=read_version,
                 **_dataset_load_kwargs(storage_options, namespace_kwargs, block_size),
             )
             available_fragments = {f.fragment_id for f in dataset.get_fragments()}
@@ -1611,7 +1615,7 @@ def create_index(
         )
     else:
         # LanceDataset object passed directly
-        dataset_obj = uri
+        dataset_obj = with_resolved_uri(uri)
         dataset_uri = dataset_obj.uri
         if not merged_storage_options:
             merged_storage_options = (
@@ -1636,6 +1640,7 @@ def create_index(
             f"Index with name '{name}' already exists. Set replace=True to replace it."
         )
 
+    read_version = dataset_obj.version
     fragments = dataset_obj.get_fragments()
     if not fragments:
         raise ValueError("Dataset contains no fragments")
@@ -1714,6 +1719,7 @@ def create_index(
         )
         return _handle_vector_fragment_index(
             dataset_uri=dataset_uri,
+            read_version=read_version,
             column=column,
             index_type=index_type_name,
             name=name,
@@ -1749,6 +1755,7 @@ def create_index(
 
     dataset_obj = LanceDataset(
         dataset_uri,
+        version=read_version,
         **_dataset_load_kwargs(merged_storage_options, namespace_kwargs, block_size),
     )
 
