@@ -25,8 +25,6 @@ def patch_memory_profiler() -> None:
         from ray.data._internal import util as ray_data_util
     except ImportError:
         return
-    if not hasattr(ray_data_util, "MemoryProfiler"):
-        return
 
     original_init = ray_data_util.MemoryProfiler.__init__
 

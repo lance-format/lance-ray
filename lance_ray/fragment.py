@@ -6,7 +6,6 @@ import pickle
 import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import ExitStack
-from copy import deepcopy
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -22,7 +21,6 @@ import pyarrow as pa
 from ray.data._internal.util import call_with_retry
 
 if TYPE_CHECKING:
-    from lance import LanceDataset
     from lance.fragment import FragmentMetadata
 
     import pandas as pd
@@ -37,21 +35,10 @@ __all__ = [
 
 from .pandas import pd_to_arrow
 from .utils import (
-    DatasetAnchor,
-    _absolute_uri,
-    copy_base_store_params,
-    find_write_dataset,
-    fragment_target_id,
-    get_namespace_kwargs,
     get_write_fragments_kwargs,
     materialize_initial_bases,
     normalize_initial_bases,
-    resolve_write_bases,
 )
-
-# pickle.loads reads one object and ignores trailing bytes. Keep the public
-# two-column format and the original FragmentMetadata object for older readers.
-_TARGET_TRAILER = b"LanceRayFragment\x01"
 
 FragmentBlock: TypeAlias = Union[pa.Table, "pd.DataFrame", dict[str, Any]]
 FragmentStream: TypeAlias = Iterable[FragmentBlock]
@@ -60,9 +47,8 @@ FragmentStreamFactory: TypeAlias = Callable[[], FragmentStream]
 
 def write_fragment(
     stream: FragmentStream | FragmentStreamFactory,
-    uri: "str | LanceDataset",
+    uri: str,
     *,
-    mode: str = "append",
     schema: Optional[pa.Schema] = None,
     max_rows_per_file: int = 64 * 1024 * 1024,
     max_bytes_per_file: Optional[int] = None,
@@ -148,7 +134,6 @@ def write_fragment(
         return write_fragments(
             reader,
             uri,
-            mode=mode,
             return_transaction=False,
             schema=attempt_schema,
             max_rows_per_file=max_rows_per_file,
@@ -352,8 +337,8 @@ def _unsupported_write_fragments_option_error(option: str) -> RuntimeError:
 class LanceFragmentWriter:
     """Write a fragment to one of Lance fragment.
 
-    Construct the writer on the driver and pass the instance to ``map_batches``
-    so every worker stages fragments against the same destination snapshot.
+    This Writer can be used in case to write large-than-memory data to lance,
+    in distributed fashion.
 
     Parameters
     ----------
@@ -425,10 +410,6 @@ class LanceFragmentWriter:
         Multiple attempts recreate the transformed stream from the original
         Arrow table, without IPC staging. The transform may execute more than
         once and must return complete, logically equivalent output each time.
-    mode : {"create", "append", "overwrite"}, optional
-        Fragment write mode. Defaults to append for an existing destination and
-        create for a new one. Set overwrite when replacing an existing table
-        so Lance assigns field IDs for the replacement schema.
 
     """
 
@@ -455,7 +436,6 @@ class LanceFragmentWriter:
         namespace_properties: Optional[dict[str, str]] = None,
         table_id: Optional[list[str]] = None,
         retry_params: Optional[dict[str, Any]] = None,
-        mode: Optional[Literal["create", "append", "overwrite"]] = None,
     ):
         if use_legacy_format is not None and data_storage_version is None:
             warnings.warn(
@@ -476,69 +456,7 @@ class LanceFragmentWriter:
             stacklevel=2,
         )
 
-        self.uri = _absolute_uri(uri)
-        storage_options = deepcopy(storage_options)
-        base_store_params = copy_base_store_params(
-            base_store_params, creating_bases=bool(initial_bases)
-        )
-        namespace_properties = deepcopy(namespace_properties)
-        table_id = deepcopy(table_id)
-        namespace_kwargs = get_namespace_kwargs(
-            namespace_impl, namespace_properties, table_id
-        )
-        if namespace_kwargs:
-            from lance_namespace import DescribeTableRequest, TableNotFoundError
-
-            try:
-                info = namespace_kwargs["namespace_client"].describe_table(
-                    DescribeTableRequest(id=table_id, check_declared=True)
-                )
-            except TableNotFoundError:
-                pass
-            else:
-                if info.storage_options:
-                    storage_options = {
-                        **(storage_options or {}),
-                        **info.storage_options,
-                    }
-                namespace_kwargs["namespace_client_managed_versioning"] = (
-                    info.managed_versioning is True
-                )
-        target = find_write_dataset(
-            self.uri,
-            storage_options=storage_options,
-            base_store_params=base_store_params,
-            **namespace_kwargs,
-        )
-        self._anchor = (
-            DatasetAnchor.from_dataset(
-                target, namespace_impl, namespace_properties, table_id
-            )
-            if target is not None
-            else None
-        )
-        if mode is not None and mode not in ("create", "append", "overwrite"):
-            raise ValueError(f"Unknown write mode {mode!r}")
-        self._mode = mode or ("append" if self._anchor is not None else "create")
-        if self._mode == "append" and target is None:
-            raise ValueError("Cannot append fragments to a missing dataset")
-        if self._mode == "create" and target is not None:
-            raise ValueError(
-                "Cannot create fragments for an existing dataset in create mode"
-            )
-        self.initial_bases = normalize_initial_bases(initial_bases)
-        self.target_bases = resolve_write_bases(
-            self.initial_bases, target_bases, uri, self.uri
-        )
-        self._target_id = fragment_target_id(
-            self.uri,
-            self._anchor,
-            self._mode,
-            self.initial_bases,
-            storage_options,
-            base_store_params,
-            target,
-        )
+        self.uri = uri
         self.schema = schema
         self.transform = transform if transform is not None else lambda x: x
 
@@ -549,6 +467,8 @@ class LanceFragmentWriter:
         self.enable_stable_row_ids = enable_stable_row_ids
         self.storage_options = storage_options
         self.base_store_params = base_store_params
+        self.initial_bases = normalize_initial_bases(initial_bases)
+        self.target_bases = target_bases
         self.target_all_bases = target_all_bases
         self.external_blob_mode = external_blob_mode
         self.allow_external_blob_outside_bases = allow_external_blob_outside_bases
@@ -592,8 +512,7 @@ class LanceFragmentWriter:
 
         fragments = write_fragment(
             stream_factory,
-            self._anchor.open() if self._anchor is not None else self.uri,
-            mode=self._mode,
+            self.uri,
             schema=self.schema,
             max_rows_per_file=self.max_rows_per_file,
             max_rows_per_group=self.max_rows_per_group,
@@ -614,10 +533,7 @@ class LanceFragmentWriter:
         )
         return pa.Table.from_pydict(
             {
-                "fragment": [
-                    pickle.dumps(fragment) + _TARGET_TRAILER + self._target_id
-                    for fragment, _ in fragments
-                ],
+                "fragment": [pickle.dumps(fragment) for fragment, _ in fragments],
                 "schema": [pickle.dumps(schema) for _, schema in fragments],
             }
         )

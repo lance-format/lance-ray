@@ -4,13 +4,15 @@ import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Optional, cast
 
 import lance
 import lance_ray as lr
 import pyarrow as pa
 import pytest
 import ray
+from lance.commit import CommitConflictError
+from lance_ray import io
 
 import pandas as pd
 
@@ -19,6 +21,68 @@ import pandas as pd
 def temp_dir() -> Iterator[str]:
     with tempfile.TemporaryDirectory() as temp_dir:
         yield temp_dir
+
+
+@pytest.mark.parametrize(
+    "from_rows", [False, True], ids=["add_columns", "add_columns_from"]
+)
+def test_tag_move_preserves_column_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, from_rows: bool
+) -> None:
+    path = str(tmp_path / "table")
+    main = lance.write_dataset(pa.table({"id": [0]}), path)
+    branch = main.create_branch("feature")
+    lance.write_dataset(pa.table({"id": [1]}), branch.uri, mode="append")
+    main = lance.write_dataset(pa.table({"id": [2]}), path, mode="append")
+    main.tags.create("selected", ("feature", main.version))
+    dispatch = "read_datasource" if from_rows else "_handle_fragment"
+    original = getattr(io, dispatch)
+
+    def move_tag(*args: Any, **kwargs: Any) -> Any:
+        main.tags.update("selected", main.version)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(io, dispatch, move_tag)
+    if from_rows:
+        lr.add_columns_from(
+            path,
+            transform=lambda batch: {"copied": batch["id"]},
+            read_version="selected",
+        )
+    else:
+        lr.add_columns(
+            path, transform={"copied": "id"}, read_version="selected", concurrency=2
+        )
+
+    assert lance.dataset(branch.uri).to_table()["copied"].to_pylist() == [0, 1]
+    assert "copied" not in lance.dataset(path).schema.names
+
+
+def test_merge_retry_preserves_concurrent_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(tmp_path / "table")
+    lance.write_dataset(pa.table({"id": [0, 1, 2]}), path)
+    rows = lr.read_lance(path, with_metadata=True).map_batches(
+        lambda batch: {"copied": batch["id"], "_rowaddr": batch["_rowaddr"]}
+    )
+    commit = lance.LanceDataset.commit
+    versions: list[int] = []
+
+    def delete_before_commit(*args: Any, **kwargs: Any) -> Any:
+        if not versions:
+            lance.dataset(path).delete("id = 1")
+        versions.append(kwargs["read_version"])
+        return commit(*args, **kwargs)
+
+    monkeypatch.setattr(
+        lance.LanceDataset, "commit", staticmethod(delete_before_commit)
+    )
+    monkeypatch.setattr(io, "_COMMIT_RETRY_DELAY_S", 0)
+    with pytest.raises(CommitConflictError):
+        lr.merge_columns_from(path, rows)
+    assert set(versions) == {1}
+    assert lance.dataset(path).to_table()["id"].to_pylist() == [0, 2]
 
 
 class TestReadLanceWithMetadata:
@@ -252,34 +316,61 @@ class TestAddColumnsFrom:
         assert uri == "s3://bucket-a/table-a.lance"
         assert storage_options == {"access_key_id": "local-ak"}
 
-    def test_managed_namespace_read_and_merge_share_one_snapshot(
-        self, tmp_path: Path
+    def test_namespace_args_preserved_for_scan_and_merge(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import lance_namespace as ln
+        calls = {}
 
-        props = {
-            "root": str(tmp_path),
-            "manifest_enabled": "true",
-            "table_version_tracking_enabled": "true",
-        }
-        ns = ln.connect("dir", props)
-        tid = ["events"]
-        ds = lance.write_dataset(
-            pa.table({"value": [2, 3, 4]}),
-            namespace_client=ns,
-            table_id=tid,
-            max_rows_per_file=2,
+        class FakeRayDataset:
+            def map_batches(
+                self, fn: Any, batch_format: Optional[str] = None
+            ) -> "FakeRayDataset":
+                calls["map_batches"] = {
+                    "fn": fn,
+                    "batch_format": batch_format,
+                }
+                return self
+
+        planned = object()
+
+        def fake_source(*args: Any, **kwargs: Any) -> SimpleNamespace:
+            calls["source"] = {"args": args, "kwargs": kwargs}
+            return SimpleNamespace(lance_dataset=planned)
+
+        def fake_merge_columns_from(*args: Any, **kwargs: Any) -> None:
+            calls["merge_columns_from"] = {"args": args, "kwargs": kwargs}
+
+        monkeypatch.setattr("lance_ray.io.LanceDatasource", fake_source)
+        monkeypatch.setattr(
+            "lance_ray.io.read_datasource", lambda *a, **kw: FakeRayDataset()
         )
-        assert ns.describe_table(ln.DescribeTableRequest(id=tid)).managed_versioning
+        monkeypatch.setattr("lance_ray.io._merge_columns_from", fake_merge_columns_from)
+
+        def add_double(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
+            return {"doubled": [int(x) * 2 for x in batch["value"]]}
+
         lr.add_columns_from(
-            namespace_impl="dir",
-            namespace_properties=props,
-            table_id=tid,
-            transform=lambda batch: {"doubled": [v * 2 for v in batch["value"]]},
+            transform=add_double,
+            storage_options={"region": "us-east-1"},
+            namespace_impl="rest",
+            namespace_properties={"uri": "http://127.0.0.1:9101/lance"},
+            table_id=["lance_catalog", "sales", "orders"],
         )
-        latest = lance.dataset(namespace_client=ns, table_id=tid)
-        assert latest.version == ds.version + 1
-        assert latest.to_table()["doubled"].to_pylist() == [4, 6, 8]
+
+        read_kwargs = calls["source"]["kwargs"]
+        assert calls["source"]["args"] == (None,)
+        assert read_kwargs["namespace_impl"] == "rest"
+        assert read_kwargs["namespace_properties"] == {
+            "uri": "http://127.0.0.1:9101/lance"
+        }
+        assert read_kwargs["table_id"] == ["lance_catalog", "sales", "orders"]
+        assert read_kwargs["storage_options"] == {"region": "us-east-1"}
+        assert read_kwargs["with_metadata"] is True
+
+        merge_kwargs = calls["merge_columns_from"]["kwargs"]
+        assert calls["merge_columns_from"]["args"][0] is planned
+        assert merge_kwargs["namespace_impl"] == "rest"
+        assert merge_kwargs["table_id"] == ["lance_catalog", "sales", "orders"]
 
     def test_uri_and_namespace_are_mutually_exclusive(self) -> None:
         def add_double(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:

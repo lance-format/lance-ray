@@ -694,18 +694,6 @@ def test_blob_v2_reference_multi_base_all_lance_ray_paths(tmp_path: Path) -> Non
     )
     assert df_proj["blob"].tolist() == [external_payload, None]
 
-    lr.add_columns_from(
-        str(path),
-        transform=lambda batch: {
-            "size": [len(blob) if blob is not None else None for blob in batch["blob"]]
-        },
-        read_columns=["blob"],
-        base_store_params=base_store_params,
-    )
-    sizes = lance.dataset(path).to_table(columns=["id", "size"]).sort_by("id")
-    expected = [len(inline_payload), len(external_payload), None]
-    assert sizes["size"].to_pylist() == expected
-
     # Streaming write_lance.
     stream_path = tmp_path / "blob_v2_multi_base_stream.lance"
     lr.write_lance(

@@ -158,8 +158,8 @@ class _FakeFragment:
 
 
 class _FakeDataset:
-    initial_storage_options: dict[str, str] = {}
     uri = "memory://fake"
+    _ds = SimpleNamespace(_reconfigure=lambda: SimpleNamespace(uri="memory://fake"))
     schema = _FakeSchema()
     lance_schema = _FakeLanceSchema()
     version = 1
@@ -183,22 +183,6 @@ class _FakeDataset:
     def commit_existing_index_segments(self, **kwargs: Any) -> "_FakeDataset":
         self.commit_kwargs = kwargs
         return self
-
-
-def _mock_index_dataset(monkeypatch: pytest.MonkeyPatch) -> Any:
-    from lance_ray.utils import DatasetAnchor
-
-    dataset = _FakeDataset()
-    monkeypatch.setattr(index_mod, "copy", lambda ds: ds)
-    monkeypatch.setattr(
-        DatasetAnchor,
-        "from_dataset",
-        lambda ds, *args, **options: SimpleNamespace(
-            open=lambda driver=None: ds, options=options
-        ),
-    )
-    monkeypatch.setattr(index_mod, "share_anchor", lambda anchor: anchor)
-    return dataset
 
 
 def test_map_async_with_pool_dispatches_to_idle_workers() -> None:
@@ -354,7 +338,7 @@ def _patch_create_index(
 
     monkeypatch.setattr(index_mod, "_check_pylance_version", lambda: None)
     monkeypatch.setattr(index_mod, "IndicesBuilder", FakeIndicesBuilder)
-    monkeypatch.setattr(index_mod, "open_dataset", lambda *args, **kwargs: fake_dataset)
+    monkeypatch.setattr(index_mod, "LanceDataset", lambda *args, **kwargs: fake_dataset)
     monkeypatch.setattr(
         index_mod,
         "_put_vector_index_artifacts_in_object_store",
@@ -369,7 +353,7 @@ def test_create_index_passes_global_training_options_to_segment_build(
     """Global training options must reach driver training and segment builds."""
 
     captured: dict[str, Any] = {}
-    fake_dataset = _mock_index_dataset(monkeypatch)
+    fake_dataset: Any = _FakeDataset()
     _patch_create_index(monkeypatch, fake_dataset, captured)
 
     updated_dataset: Any = index_mod.create_index(
@@ -404,7 +388,7 @@ def test_create_index_supports_ivf_rq(monkeypatch: pytest.MonkeyPatch) -> None:
     """IVF_RQ should build and share a RaBitQ model when one is not provided."""
 
     captured: dict[str, Any] = {}
-    fake_dataset = _mock_index_dataset(monkeypatch)
+    fake_dataset: Any = _FakeDataset()
 
     class FakeIndicesBuilder:
         dimension = 16
@@ -453,7 +437,7 @@ def test_create_index_supports_ivf_rq(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(index_mod, "_check_pylance_version", lambda: None)
     monkeypatch.setattr(index_mod, "IndicesBuilder", FakeIndicesBuilder)
-    monkeypatch.setattr(index_mod, "open_dataset", lambda *args, **kwargs: fake_dataset)
+    monkeypatch.setattr(index_mod, "LanceDataset", lambda *args, **kwargs: fake_dataset)
     monkeypatch.setattr(
         index_mod,
         "_handle_vector_fragment_index",
@@ -497,7 +481,7 @@ def test_create_index_uses_provided_ivf_rq_model(
     """A caller-provided RaBitQ model should be shared without rebuilding it."""
 
     captured: dict[str, Any] = {}
-    fake_dataset = _mock_index_dataset(monkeypatch)
+    fake_dataset: Any = _FakeDataset()
 
     class FakeIndicesBuilder:
         dimension = 16
@@ -541,7 +525,7 @@ def test_create_index_uses_provided_ivf_rq_model(
 
     monkeypatch.setattr(index_mod, "_check_pylance_version", lambda: None)
     monkeypatch.setattr(index_mod, "IndicesBuilder", FakeIndicesBuilder)
-    monkeypatch.setattr(index_mod, "open_dataset", lambda *args, **kwargs: fake_dataset)
+    monkeypatch.setattr(index_mod, "LanceDataset", lambda *args, **kwargs: fake_dataset)
     monkeypatch.setattr(
         index_mod,
         "_handle_vector_fragment_index",
@@ -628,7 +612,7 @@ def test_create_scalar_index_uses_segment_path(
     """Migrated scalar indexes should use Lance's segment workflow."""
 
     captured: dict[str, Any] = {"loads": []}
-    fake_dataset = _mock_index_dataset(monkeypatch)
+    fake_dataset: Any = _FakeDataset()
 
     def fake_lance_dataset(*args: Any, **kwargs: Any) -> Any:
         captured["loads"].append(kwargs)
@@ -653,7 +637,7 @@ def test_create_scalar_index_uses_segment_path(
             }
         ]
 
-    monkeypatch.setattr(index_mod, "open_dataset", fake_lance_dataset)
+    monkeypatch.setattr(index_mod, "LanceDataset", fake_lance_dataset)
     monkeypatch.setattr(
         index_mod,
         "_handle_scalar_segment_index",
@@ -670,11 +654,11 @@ def test_create_scalar_index_uses_segment_path(
     )
 
     assert updated_dataset is fake_dataset
-    assert [load["block_size"] for load in captured["loads"]] == [4096]
+    assert [load["block_size"] for load in captured["loads"]] == [4096, 4096]
+    assert captured["loads"][-1]["version"] == fake_dataset.version
+    assert captured["fragment_handler_kwargs"]["read_version"] == fake_dataset.version
     assert captured["fragment_handler_kwargs"]["index_type"] == index_type
-    assert (
-        captured["fragment_handler_kwargs"]["anchor_ref"].options["block_size"] == 4096
-    )
+    assert captured["fragment_handler_kwargs"]["block_size"] == 4096
     assert fake_dataset.commit_kwargs["segments"] == ["segment"]
 
 
@@ -684,7 +668,7 @@ def test_create_ordered_scalar_index_rejects_interval_column(
 ) -> None:
     """Intervals should fail validation before Ray workers start."""
 
-    fake_dataset = _mock_index_dataset(monkeypatch)
+    fake_dataset: Any = _FakeDataset()
     monkeypatch.setattr(
         fake_dataset,
         "schema",
@@ -716,7 +700,7 @@ def test_create_index_passes_block_size_to_loads_and_handler(
     """The vector index path should use block_size for driver and worker loads."""
 
     captured: dict[str, Any] = {"loads": []}
-    fake_dataset = _mock_index_dataset(monkeypatch)
+    fake_dataset: Any = _FakeDataset()
 
     class FakeIndicesBuilder:
         dimension = 16
@@ -759,7 +743,7 @@ def test_create_index_passes_block_size_to_loads_and_handler(
 
     monkeypatch.setattr(index_mod, "_check_pylance_version", lambda: None)
     monkeypatch.setattr(index_mod, "IndicesBuilder", FakeIndicesBuilder)
-    monkeypatch.setattr(index_mod, "open_dataset", fake_lance_dataset)
+    monkeypatch.setattr(index_mod, "LanceDataset", fake_lance_dataset)
     monkeypatch.setattr(
         index_mod,
         "_handle_vector_fragment_index",
@@ -784,10 +768,10 @@ def test_create_index_passes_block_size_to_loads_and_handler(
     )
 
     assert updated_dataset is fake_dataset
-    assert [load["block_size"] for load in captured["loads"]] == [8192]
-    assert (
-        captured["fragment_handler_kwargs"]["anchor_ref"].options["block_size"] == 8192
-    )
+    assert [load["block_size"] for load in captured["loads"]] == [8192, 8192]
+    assert captured["loads"][-1]["version"] == fake_dataset.version
+    assert captured["fragment_handler_kwargs"]["read_version"] == fake_dataset.version
+    assert captured["fragment_handler_kwargs"]["block_size"] == 8192
     assert captured["put_artifacts"] == ("ivf_centroids", "pq_codebook")
     assert fake_dataset.commit_kwargs["segments"] == ["segment"]
 
@@ -797,29 +781,29 @@ def test_fragment_handlers_pass_block_size_to_dataset_load(
 ) -> None:
     """Worker-side scalar and vector handlers should load datasets with block_size."""
 
-    import lance
-    from lance_ray.utils import DatasetAnchor
+    captured: dict[str, Any] = {"loads": []}
+    fake_dataset: Any = _FakeDataset()
 
-    fake_dataset = _FakeDataset()
-    worker_sizes: list[int] = []
-
-    def open_worker(uri: str, *, version: int, block_size: int) -> Any:
-        assert uri == "memory://fragments" and version == 3
-        worker_sizes.append(block_size)
+    def fake_lance_dataset(*args: Any, **kwargs: Any) -> Any:
+        captured["loads"].append(kwargs)
         return fake_dataset
 
-    monkeypatch.setattr(lance, "LanceDataset", open_worker)
+    monkeypatch.setattr(index_mod, "LanceDataset", fake_lance_dataset)
 
-    scalar_handler = index_mod._handle_scalar_segment_index(
-        anchor_ref=DatasetAnchor("memory://fragments", 3, {"block_size": 4096}),
+    scalar_handler = index_mod._handle_fragment_index(
+        dataset_uri="memory://fake",
+        read_version=7,
         column="value",
         index_type="LABEL_LIST",
         name="value_idx",
+        index_uuid="scalar-index",
         replace=False,
         train=True,
+        block_size=4096,
     )
     vector_handler = index_mod._handle_vector_fragment_index(
-        anchor_ref=DatasetAnchor("memory://fragments", 3, {"block_size": 8192}),
+        dataset_uri="memory://fake",
+        read_version=8,
         column="vector",
         index_type="IVF_PQ",
         name="vector_idx",
@@ -830,11 +814,13 @@ def test_fragment_handlers_pass_block_size_to_dataset_load(
         num_sub_vectors=4,
         ivf_centroids=cast(Any, "ivf_centroids"),
         pq_codebook=cast(Any, "pq_codebook"),
+        block_size=8192,
     )
 
     assert scalar_handler([0])["status"] == "success"
     assert vector_handler([0])["status"] == "success"
-    assert worker_sizes == [4096, 8192]
+    assert [load["block_size"] for load in captured["loads"]] == [4096, 8192]
+    assert [load["version"] for load in captured["loads"]] == [7, 8]
 
 
 def test_vector_fragment_handler_resolves_shared_artifact_refs(
@@ -846,7 +832,7 @@ def test_vector_fragment_handler_resolves_shared_artifact_refs(
         def __init__(self, value: Any) -> None:
             self.value = value
 
-    fake_dataset = _FakeDataset()
+    fake_dataset: Any = _FakeDataset()
     captured: dict[str, Any] = {"gets": []}
 
     def fake_get(ref: Any) -> Any:
@@ -857,10 +843,13 @@ def test_vector_fragment_handler_resolves_shared_artifact_refs(
     # ``_load_index_module_with_stubs``, so patch it rather than the real one.
     monkeypatch.setattr(index_mod.ray, "ObjectRef", FakeObjectRef, raising=False)  # type: ignore[attr-defined]
     monkeypatch.setattr(index_mod.ray, "get", fake_get, raising=False)  # type: ignore[attr-defined]
+    monkeypatch.setattr(index_mod, "LanceDataset", lambda *args, **kwargs: fake_dataset)
+
     ivf_ref = FakeObjectRef("ivf_centroids")
     pq_ref = FakeObjectRef("pq_codebook")
     vector_handler = index_mod._handle_vector_fragment_index(
-        anchor_ref=SimpleNamespace(open=lambda: fake_dataset),
+        dataset_uri="memory://fake",
+        read_version=1,
         column="vector",
         index_type="IVF_PQ",
         name="vector_idx",
@@ -931,10 +920,12 @@ def test_vector_fragment_handler_pins_lance_cpu_threads(
     monkeypatch.setenv("LANCE_CPU_THREADS", "unset")
     monkeypatch.delenv("LANCE_CPU_THREADS")
     _fake_runtime_context(monkeypatch, {"CPU": 16.0})
-    fake_dataset = _FakeDataset()
+    fake_dataset: Any = _FakeDataset()
+    monkeypatch.setattr(index_mod, "LanceDataset", lambda *args, **kwargs: fake_dataset)
 
     handler = index_mod._handle_vector_fragment_index(
-        anchor_ref=SimpleNamespace(open=lambda: fake_dataset),
+        dataset_uri="memory://fake",
+        read_version=1,
         column="vector",
         index_type="IVF_FLAT",
         name="vector_idx",
@@ -957,7 +948,7 @@ def test_create_index_trains_on_ray_worker_when_requested(
     """training_ray_remote_args runs Phase 1 as a Ray task on the pinned version."""
 
     captured: dict[str, Any] = {}
-    fake_dataset = _mock_index_dataset(monkeypatch)
+    fake_dataset: Any = _FakeDataset()
     _patch_create_index(monkeypatch, fake_dataset, captured)
 
     class FakeTask:
@@ -967,7 +958,7 @@ def test_create_index_trains_on_ray_worker_when_requested(
 
         def remote(self, *args: Any, **kwargs: Any) -> Any:
             captured["task_args"] = (args, kwargs)
-            return index_mod._train_worker_models(*args, **kwargs)
+            return index_mod._train_vector_index_models(*args, **kwargs)
 
     monkeypatch.setattr(index_mod.ray, "remote", lambda fn: FakeTask(), raising=False)  # type: ignore[attr-defined]
     monkeypatch.setattr(index_mod.ray, "get", lambda value: value, raising=False)  # type: ignore[attr-defined]
@@ -984,8 +975,11 @@ def test_create_index_trains_on_ray_worker_when_requested(
     )
 
     assert captured["task_options"] == {"num_gpus": 1, "num_cpus": 8}
-    (snapshot,) = captured["task_args"][0]
-    assert snapshot.open() is fake_dataset
+    (training_dataset,) = captured["task_args"][0]
+    assert (training_dataset.uri, training_dataset.version) == (
+        fake_dataset.uri,
+        fake_dataset.version,
+    )
     assert captured["train_ivf"]["accelerator"] == "cuda"
     assert "accelerator" not in fake_dataset.vector_index_kwargs
     assert fake_dataset.commit_kwargs["segments"] == ["segment"]

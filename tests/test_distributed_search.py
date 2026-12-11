@@ -1,3 +1,4 @@
+import pickle
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,7 +17,6 @@ from lance_ray.search import (
     _select_vector_index,
     _validate_search_scanner_options,
 )
-from lance_ray.utils import DatasetAnchor
 
 
 class _FakeFragment:
@@ -40,12 +40,17 @@ def _index_with_segments(*segments: Any) -> SimpleNamespace:
     )
 
 
-def _mock_anchor(monkeypatch: pytest.MonkeyPatch, dataset: Any) -> object:
-    ref = object()
-    monkeypatch.setattr(
-        search_mod, "open_anchor", lambda value: dataset if value is ref else None
-    )
-    return ref
+def _mock_pickled_dataset(monkeypatch: pytest.MonkeyPatch, dataset: Any) -> bytes:
+    search_mod._load_pickled_dataset.cache_clear()
+    search_mod._load_pickled_dataset_ref.cache_clear()
+    pickled_dataset = f"pickled-dataset-{id(dataset)}".encode()
+
+    def fake_loads(value: Any) -> Any:
+        assert value == pickled_dataset
+        return dataset
+
+    monkeypatch.setattr(pickle, "loads", fake_loads)
+    return pickled_dataset
 
 
 def test_select_vector_index_raises_for_missing_explicit_index_name() -> None:
@@ -201,7 +206,7 @@ def test_execute_indexed_vector_search_plan_does_not_pass_fragments(
 
     result = _execute_vector_search_plan(
         _SearchPlan(fragment_ids=[1, 2], index_segments=["S1"]),
-        anchor_ref=_mock_anchor(monkeypatch, FakeDataset()),
+        pickled_dataset=_mock_pickled_dataset(monkeypatch, FakeDataset()),
         base_scanner_options={"fast_search": False},
         nearest={"column": "vector", "q": [0.0, 0.0], "k": 1},
         candidate_k=1,
@@ -228,7 +233,7 @@ def test_execute_indexed_vector_search_plan_without_index_segments_support(
     with pytest.raises(RuntimeError, match="index_segments"):
         _execute_vector_search_plan(
             _SearchPlan(fragment_ids=[1, 2], index_segments=["S1"]),
-            anchor_ref=_mock_anchor(monkeypatch, FakeDataset()),
+            pickled_dataset=_mock_pickled_dataset(monkeypatch, FakeDataset()),
             base_scanner_options={"columns": ["id"], "fast_search": True},
             nearest={"column": "vector", "q": [0.0, 0.0], "k": 1},
             candidate_k=1,
@@ -260,7 +265,7 @@ def test_execute_fallback_vector_search_plan_computes_local_top_k(
 
     result = _execute_vector_search_plan(
         _SearchPlan(fragment_ids=[7], index_segments=[]),
-        anchor_ref=_mock_anchor(monkeypatch, FakeDataset()),
+        pickled_dataset=_mock_pickled_dataset(monkeypatch, FakeDataset()),
         base_scanner_options={"columns": ["id", "_distance"], "fast_search": False},
         nearest={"column": "vector", "q": [0.0, 0.0], "k": 2},
         candidate_k=2,
@@ -301,7 +306,7 @@ def test_execute_indexed_vector_search_plan_can_analyze_plan(
 
     result = _execute_vector_search_plan(
         _SearchPlan(fragment_ids=[1], index_segments=["S1"]),
-        anchor_ref=_mock_anchor(monkeypatch, FakeDataset()),
+        pickled_dataset=_mock_pickled_dataset(monkeypatch, FakeDataset()),
         base_scanner_options={"fast_search": False},
         nearest={"column": "vector", "q": [0.0, 0.0], "k": 1},
         candidate_k=1,
@@ -342,7 +347,7 @@ def test_execute_fallback_vector_search_plan_can_analyze_plan(
 
     result = _execute_vector_search_plan(
         _SearchPlan(fragment_ids=[7], index_segments=[]),
-        anchor_ref=_mock_anchor(monkeypatch, FakeDataset()),
+        pickled_dataset=_mock_pickled_dataset(monkeypatch, FakeDataset()),
         base_scanner_options={"columns": ["id", "_distance"], "fast_search": False},
         nearest={"column": "vector", "q": [0.0, 0.0], "k": 2},
         candidate_k=2,
@@ -441,15 +446,14 @@ def test_vector_search_reuses_global_pool(monkeypatch: pytest.MonkeyPatch) -> No
             return [_FakeFragment(1)]
 
     plan = _SearchPlan(fragment_ids=[1], index_segments=["S1"])
-    monkeypatch.setattr(search_mod, "open_dataset", FakeDataset)
+    monkeypatch.setattr(search_mod, "LanceDataset", FakeDataset)
     monkeypatch.setattr(
         search_mod,
         "_select_vector_index",
         lambda *args, **kwargs: object(),
     )
     monkeypatch.setattr(search_mod, "_plan_vector_search", lambda **kwargs: [plan])
-    monkeypatch.setattr(DatasetAnchor, "from_dataset", lambda *args, **kwargs: object())
-    monkeypatch.setattr(search_mod, "share_anchor", lambda anchor: anchor)
+    monkeypatch.setattr(pickle, "dumps", lambda dataset: b"pickled-dataset")
     monkeypatch.setattr(ray, "is_initialized", lambda: False)
 
     pool_mod.set_global_pool(FakeGlobalPool())
@@ -470,7 +474,7 @@ def test_vector_search_reuses_global_pool(monkeypatch: pytest.MonkeyPatch) -> No
     ]
 
 
-def test_vector_search_shares_and_reuses_snapshot_on_worker(
+def test_vector_search_puts_pickled_dataset_in_ray_object_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events: list[Any] = []
@@ -515,15 +519,15 @@ def test_vector_search_shares_and_reuses_snapshot_on_worker(
             )
 
     fake_dataset = FakeDataset()
-    anchor = SimpleNamespace(open=lambda: fake_dataset)
+    pickled_dataset = b"pickled-dataset"
 
     def fake_lance_dataset(*args: Any, **kwargs: Any) -> Any:
         events.append(("LanceDataset", args, kwargs))
         return fake_dataset
 
-    def capture(dataset: Any, *args: Any, **kwargs: Any) -> Any:
-        assert dataset is fake_dataset
-        return anchor
+    def fake_dumps(dataset: Any) -> Any:
+        events.append(("pickle.dumps", dataset is fake_dataset))
+        return pickled_dataset
 
     def fake_put(value: Any) -> Any:
         events.append(("ray.put", value))
@@ -533,24 +537,31 @@ def test_vector_search_shares_and_reuses_snapshot_on_worker(
         events.append(("ray.get", ref.value))
         return ref.value
 
+    def fake_loads(value: Any) -> Any:
+        events.append(("pickle.loads", value))
+        assert value == pickled_dataset
+        return fake_dataset
+
     plans = [
         _SearchPlan(fragment_ids=[1], index_segments=["S1"]),
         _SearchPlan(fragment_ids=[2], index_segments=["S2"]),
     ]
 
-    monkeypatch.setattr(search_mod, "open_dataset", fake_lance_dataset)
+    monkeypatch.setattr(search_mod, "LanceDataset", fake_lance_dataset)
     monkeypatch.setattr(
         search_mod,
         "_select_vector_index",
         lambda *args, **kwargs: object(),
     )
     monkeypatch.setattr(search_mod, "_plan_vector_search", lambda **kwargs: plans)
-    monkeypatch.setattr(DatasetAnchor, "from_dataset", capture)
+    monkeypatch.setattr(pickle, "dumps", fake_dumps)
+    monkeypatch.setattr(pickle, "loads", fake_loads)
     monkeypatch.setattr(ray, "ObjectRef", FakeObjectRef, raising=False)
     monkeypatch.setattr(ray, "is_initialized", lambda: True)
     monkeypatch.setattr(ray, "put", fake_put)
     monkeypatch.setattr(ray, "get", fake_get)
-    search_mod._load_worker_dataset.cache_clear()
+    search_mod._load_pickled_dataset.cache_clear()
+    search_mod._load_pickled_dataset_ref.cache_clear()
 
     pool_mod.set_global_pool(FakeGlobalPool())
     try:
@@ -561,19 +572,18 @@ def test_vector_search_shares_and_reuses_snapshot_on_worker(
         )
     finally:
         pool_mod.clear_global_pool()
-        search_mod._load_worker_dataset.cache_clear()
+        search_mod._load_pickled_dataset.cache_clear()
+        search_mod._load_pickled_dataset_ref.cache_clear()
 
     assert isinstance(result, pa.Table)
     assert result.column("id").to_pylist() == [1]
     assert events == [
-        (
-            "LanceDataset",
-            ("dataset", None, None, None, None),
-            {"block_size": None, "base_store_params": None},
-        ),
-        ("ray.put", anchor),
+        ("LanceDataset", ("dataset",), {"storage_options": {}}),
+        ("pickle.dumps", True),
+        ("ray.put", pickled_dataset),
         ("map_async", plans, 1),
-        ("ray.get", anchor),
+        ("ray.get", pickled_dataset),
+        ("pickle.loads", pickled_dataset),
         (
             "scanner",
             {

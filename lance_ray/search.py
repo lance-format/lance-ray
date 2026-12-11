@@ -6,21 +6,21 @@ from __future__ import annotations
 import inspect
 import logging
 import math
-from copy import copy
+import pickle
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import ray
 from lance.dataset import LanceDataset
 
 from .field_path import canonical_field_path, resolve_arrow_field_path
 from .pool import get_or_create_pool
 from .utils import (
-    DatasetAnchor,
-    open_anchor,
-    open_dataset,
-    share_anchor,
+    get_namespace_kwargs,
+    resolve_namespace_table,
+    validate_uri_or_namespace,
 )
 
 if TYPE_CHECKING:
@@ -43,6 +43,27 @@ class _SearchPlanUnit(NamedTuple):
     fragment_ids: set[int]
     index_segments: list[str]
     weight: int
+
+
+def _dataset_load_kwargs(
+    storage_options: Optional[dict[str, Any]],
+    namespace_kwargs: dict[str, Any],
+    block_size: Optional[int],
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "storage_options": storage_options,
+        **namespace_kwargs,
+    }
+    if block_size is not None:
+        kwargs["block_size"] = block_size
+    return kwargs
+
+
+def _get_dataset_storage_options(dataset: LanceDataset) -> dict[str, Any]:
+    try:
+        return dataset.initial_storage_options or {}
+    except AttributeError:
+        return getattr(dataset, "_storage_options", None) or {}
 
 
 def _get_fragment_id(fragment: Any) -> int:
@@ -205,20 +226,37 @@ def _pack_search_plan_units(
 
 
 @lru_cache(maxsize=16)
-def _load_worker_dataset(anchor_ref: Any) -> LanceDataset:
-    return open_anchor(anchor_ref)
+def _load_pickled_dataset(pickled_dataset: bytes) -> LanceDataset:
+    return cast(LanceDataset, pickle.loads(pickled_dataset))
+
+
+@lru_cache(maxsize=16)
+def _load_pickled_dataset_ref(pickled_dataset_ref: Any) -> LanceDataset:
+    return _load_pickled_dataset(ray.get(pickled_dataset_ref))
+
+
+def _load_worker_dataset(pickled_dataset: Any) -> LanceDataset:
+    if isinstance(pickled_dataset, ray.ObjectRef):
+        return _load_pickled_dataset_ref(pickled_dataset)
+    return _load_pickled_dataset(pickled_dataset)
+
+
+def _share_pickled_dataset_for_workers(pickled_dataset: bytes) -> tuple[Any, bool]:
+    if not ray.is_initialized():
+        return pickled_dataset, False
+    return ray.put(pickled_dataset), True
 
 
 def _execute_vector_search_plan(
     plan: _SearchPlan,
     *,
-    anchor_ref: Any,
+    pickled_dataset: Any,
     base_scanner_options: dict[str, Any],
     nearest: dict[str, Any],
     candidate_k: int,
     analyze_plan: bool,
 ) -> pa.Table | _SearchPlanAnalysis:
-    dataset = _load_worker_dataset(anchor_ref)
+    dataset = _load_worker_dataset(pickled_dataset)
 
     if not plan.index_segments:
         return _execute_flat_fallback_vector_search_plan(
@@ -555,7 +593,6 @@ def vector_search(
     columns: Optional[list[str] | dict[str, str]] = None,
     filter: Optional[Any] = None,
     storage_options: Optional[dict[str, Any]] = None,
-    base_store_params: Optional[dict[str, dict[str, Any]]] = None,
     block_size: Optional[int] = None,
     namespace_impl: Optional[str] = None,
     namespace_properties: Optional[dict[str, str]] = None,
@@ -580,8 +617,6 @@ def vector_search(
     Args:
         uri: Lance dataset object or dataset URI.  In URI mode, provide either
             ``uri`` or namespace parameters (``namespace_impl`` + ``table_id``).
-            For a namespace-backed dataset object, pass its namespace parameters for
-            worker credential renewal or catalog-managed manifest locations.
         nearest: Lance vector search options.  Must include ``column``, ``q``,
             and ``k``.  The worker-side ``k`` is raised to at least
             ``k * oversample_factor`` before the driver performs the final
@@ -598,10 +633,6 @@ def vector_search(
         filter: Filter passed to every worker scanner.
         storage_options: Storage options used to open the dataset.  In namespace
             mode these are merged with namespace-provided storage options.
-        base_store_params: Runtime-only storage options keyed by registered
-            base path URI. Used for BlobV2 references outside the dataset root.
-            Only supported in URI mode; a ``LanceDataset`` object must already
-            carry its own base store parameters.
         block_size: Optional block size in bytes used when loading the dataset.
         namespace_impl: Namespace implementation type, such as ``"dir"`` or
             ``"rest"``.
@@ -654,23 +685,30 @@ def vector_search(
         base_scanner_options["filter"] = filter
     base_scanner_options["fast_search"] = fast_search
 
+    merged_storage_options: dict[str, Any] = {}
+    if storage_options:
+        merged_storage_options.update(storage_options)
+
     if isinstance(uri, str | type(None)):
-        dataset = open_dataset(
-            uri,
-            storage_options,
-            namespace_impl,
-            namespace_properties,
-            table_id,
-            block_size=block_size,
-            base_store_params=base_store_params,
+        validate_uri_or_namespace(uri, namespace_impl, table_id)
+        uri, merged_storage_options = resolve_namespace_table(
+            uri, storage_options, namespace_impl, namespace_properties, table_id
+        )
+
+        dataset_uri = uri
+        namespace_kwargs = get_namespace_kwargs(
+            namespace_impl, namespace_properties, table_id
+        )
+        dataset = LanceDataset(
+            dataset_uri,
+            **_dataset_load_kwargs(
+                merged_storage_options, namespace_kwargs, block_size
+            ),
         )
     else:
-        if base_store_params is not None:
-            raise ValueError(
-                "'base_store_params' is only supported in URI mode. Open the "
-                "LanceDataset with base_store_params before passing it in."
-            )
-        dataset = copy(uri)
+        dataset = uri
+        if not merged_storage_options:
+            merged_storage_options.update(_get_dataset_storage_options(dataset))
 
     try:
         resolved_column = resolve_arrow_field_path(dataset.schema, column)
@@ -717,21 +755,21 @@ def vector_search(
         # Plan analysis returns before computing fallback distances.
         nearest = {**nearest, "metric": _get_index_metric(dataset, vector_index)}
 
-    anchor = DatasetAnchor.from_dataset(
-        dataset, namespace_impl, namespace_properties, table_id, block_size=block_size
-    )
+    pickled_dataset = pickle.dumps(dataset)
 
     try:
         with get_or_create_pool(
             processes=min(num_workers, len(plans)),
             ray_remote_args=ray_remote_args,
         ) as pool:
-            anchor_ref = share_anchor(anchor)
+            worker_pickled_dataset, _ = _share_pickled_dataset_for_workers(
+                pickled_dataset
+            )
 
             def run_plan(plan: _SearchPlan) -> pa.Table | _SearchPlanAnalysis:
                 return _execute_vector_search_plan(
                     plan,
-                    anchor_ref=anchor_ref,
+                    pickled_dataset=worker_pickled_dataset,
                     base_scanner_options=base_scanner_options,
                     nearest=nearest,
                     candidate_k=candidate_k,

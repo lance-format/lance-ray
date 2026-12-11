@@ -14,11 +14,10 @@ from ray.data.datasource import Datasource
 from ray.data.datasource.datasource import ReadTask
 
 from .utils import (
-    DatasetAnchor,
     array_split,
-    open_anchor,
-    open_dataset,
-    share_anchor,
+    get_namespace_kwargs,
+    get_or_create_namespace,
+    with_resolved_uri,
 )
 
 if TYPE_CHECKING:
@@ -57,8 +56,8 @@ class LanceDatasource(Datasource):
     ):
         _check_import(self, module="lance", package="pylance")
 
-        options = dict(dataset_options or {})
-        dataset_base_store_params = options.pop("base_store_params", None)
+        self._dataset_options = dict(dataset_options or {})
+        dataset_base_store_params = self._dataset_options.pop("base_store_params", None)
         if (
             base_store_params is not None
             and dataset_base_store_params is not None
@@ -68,7 +67,7 @@ class LanceDatasource(Datasource):
                 "'base_store_params' conflicts with "
                 "dataset_options['base_store_params']"
             )
-        base_store_params = (
+        self._base_store_params = (
             base_store_params
             if base_store_params is not None
             else dataset_base_store_params
@@ -79,34 +78,17 @@ class LanceDatasource(Datasource):
         if filter is not None:
             self._scanner_options["filter"] = filter
 
-        worker_options = {
-            key: options[key]
-            for key in (
-                "block_size",
-                "metadata_cache_size_bytes",
-                "index_cache_size_bytes",
-                "index_cache_size",
-            )
-            if key in options
-        }
-        self._lance_ds: Optional[lance.LanceDataset] = open_dataset(
-            uri,
-            storage_options,
-            namespace_impl,
-            namespace_properties,
-            table_id,
-            base_store_params=base_store_params,
-            dataset_options=options,
-        )
-        self.anchor_ref = share_anchor(
-            DatasetAnchor.from_dataset(
-                self._lance_ds,
-                namespace_impl,
-                namespace_properties,
-                table_id,
-                **worker_options,
-            )
-        )
+        self._uri = uri
+        self._table_id = table_id
+        self._storage_options = storage_options
+
+        # Store namespace_impl and namespace_properties for worker reconstruction.
+        # Workers will use these to reconstruct the namespace and storage options provider.
+        self._namespace_impl = namespace_impl
+        self._namespace_properties = namespace_properties
+
+        # Construct namespace from impl and properties (cached per worker)
+        self._namespace = get_or_create_namespace(namespace_impl, namespace_properties)
 
         match = []
         match.extend(self.READ_FRAGMENTS_ERRORS_TO_RETRY)
@@ -120,16 +102,32 @@ class LanceDatasource(Datasource):
         self._fragment_ids = set(fragment_ids) if fragment_ids else None
         self._with_metadata = with_metadata
 
+        self._lance_ds: Optional[lance.LanceDataset] = None
         self._fragments: Optional[list[lance.LanceFragment]] = None
-
-    def __getstate__(self) -> dict[str, Any]:
-        # Ray can plan reads in another process, where native handles must be reopened.
-        return {**self.__dict__, "_lance_ds": None, "_fragments": None}
 
     @property
     def lance_dataset(self) -> lance.LanceDataset:
         if self._lance_ds is None:
-            self._lance_ds = open_anchor(self.anchor_ref)
+            import lance
+
+            dataset_options = self._dataset_options.copy()
+            dataset_options["uri"] = self._uri
+            dataset_options["storage_options"] = self._storage_options
+            ns_kwargs = get_namespace_kwargs(
+                self._namespace_impl, self._namespace_properties, self._table_id
+            )
+            dataset_options.update(ns_kwargs)
+            base_store_params_kwargs: dict[str, Any] = {}
+            if self._base_store_params:
+                base_store_params_kwargs = {
+                    "base_store_params": self._base_store_params
+                }
+            self._lance_ds = lance.dataset(
+                **dataset_options,
+                **base_store_params_kwargs,
+            )
+            if isinstance(dataset_options.get("version"), str):
+                self._lance_ds = with_resolved_uri(self._lance_ds)
         return self._lance_ds
 
     @property
@@ -143,6 +141,22 @@ class LanceDatasource(Datasource):
             self._fragments = fragments
         return self._fragments
 
+    def _get_storage_options(self) -> Optional[dict[str, str]]:
+        dataset = self.lance_dataset
+        try:
+            return dataset.initial_storage_options
+        except AttributeError:
+            # pylance < 5 only exposes the private attribute.
+            return cast(
+                Optional[dict[str, str]], getattr(dataset, "_storage_options", None)
+            )
+
+    def _get_serialized_manifest(self) -> Optional[bytes]:
+        try:
+            return self.lance_dataset._ds.serialized_manifest()
+        except AttributeError:
+            return None
+
     def get_read_tasks(
         self, parallelism: int, *args: Any, **kwargs: Any
     ) -> list[ReadTask]:
@@ -150,6 +164,19 @@ class LanceDatasource(Datasource):
             return []
 
         read_tasks: list[ReadTask] = []
+
+        # Extract dataset components for worker reconstruction.
+        # We pass namespace_impl/properties/table_id instead of the provider object
+        # because namespace objects are not serializable. Workers will reconstruct
+        # the namespace and provider using these serializable parameters.
+        dataset_uri = self.lance_dataset.uri
+        dataset_version = self.lance_dataset.version
+        dataset_storage_options = self._get_storage_options()
+        serialized_manifest = self._get_serialized_manifest()
+        namespace_impl = self._namespace_impl
+        namespace_properties = self._namespace_properties
+        table_id = self._table_id
+        base_store_params = self._base_store_params
 
         for fragments in array_split(self.fragments, parallelism):
             if len(fragments) == 0:
@@ -194,7 +221,14 @@ class LanceDatasource(Datasource):
                 partial(
                     _read_fragments_with_retry,
                     fragment_ids,
-                    self.anchor_ref,
+                    dataset_uri,
+                    dataset_version,
+                    dataset_storage_options,
+                    serialized_manifest,
+                    namespace_impl,
+                    namespace_properties,
+                    table_id,
+                    base_store_params,
                     self._scanner_options,
                     self._retry_params,
                     self._with_metadata,
@@ -223,12 +257,38 @@ class LanceDatasource(Datasource):
 
 def _read_fragments_with_retry(
     fragment_ids: list[int],
-    anchor_ref: Any,
+    uri: str,
+    version: int,
+    storage_options: Optional[dict[str, str]],
+    manifest: Optional[bytes],
+    namespace_impl: Optional[str],
+    namespace_properties: Optional[dict[str, str]],
+    table_id: Optional[list[str]],
+    base_store_params: Optional[dict[str, dict[str, Any]]],
     scanner_options: dict[str, Any],
     retry_params: dict[str, Any],
     with_metadata: bool = False,
 ) -> Iterator[pa.Table]:
-    lance_ds = open_anchor(anchor_ref)
+    namespace_kwargs = get_namespace_kwargs(
+        namespace_impl, namespace_properties, table_id
+    )
+    base_store_params_kwargs: dict[str, Any] = {}
+    if base_store_params:
+        base_store_params_kwargs = {"base_store_params": base_store_params}
+
+    import lance
+
+    ds_kwargs: dict[str, Any] = {
+        "uri": uri,
+        "version": version,
+        "storage_options": storage_options,
+    }
+    if manifest is not None:
+        ds_kwargs["serialized_manifest"] = manifest
+    ds_kwargs.update(namespace_kwargs)
+    ds_kwargs.update(base_store_params_kwargs)
+
+    lance_ds = lance.LanceDataset(**ds_kwargs)
 
     return call_with_retry(
         partial(

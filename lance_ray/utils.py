@@ -1,17 +1,12 @@
-import json
 import os
-import re
 import sys
 from collections.abc import Iterable, Sequence
-from copy import deepcopy
-from dataclasses import dataclass, field
+from copy import copy
 from functools import lru_cache
-from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
-from urllib.parse import unquote, urlparse, urlsplit
 
 if TYPE_CHECKING:
-    import lance
+    from lance.dataset import LanceDataset
     from lance_namespace import LanceNamespace
 
 T = TypeVar("T")
@@ -22,41 +17,11 @@ _NAMESPACE_CACHE_SIZE = int(os.environ.get("LANCE_RAY_NAMESPACE_CACHE_SIZE", "16
 _PYLANCE_5 = (5, 0, 0)
 
 
-def _absolute_uri(uri: str) -> str:
-    path = os.fspath(uri)
-    if urlsplit(path).scheme and not os.path.splitdrive(path)[0]:
-        return path
-    if path == "~" or path.startswith(("~/", "~" + os.sep)):
-        path = os.path.expanduser(path)
-    return os.path.abspath(path)
-
-
-def _normalize_location(location: str) -> str:
-    """Normalize a location so equivalent spellings compare equal.
-
-    Local paths and ``file://`` URIs are compared in normalized filesystem
-    form, so ``/tmp/t.lance``, ``file:///tmp/t.lance`` and ``/tmp/./t.lance``
-    all denote the same dataset. Every other scheme only loses a trailing
-    slash: object-store keys are literal, so a ``.`` segment is key data
-    rather than navigation and must not be collapsed.
-    """
-    parsed = urlparse(location)
-    if parsed.scheme and parsed.scheme.lower() != "file":
-        return location.rstrip("/")
-    path = unquote(parsed.path) if parsed.scheme else location
-    return os.path.normpath(path)
-
-
-def find_write_dataset(uri: str, **options: Any) -> Optional["lance.LanceDataset"]:
-    import lance
-
-    try:
-        return lance.LanceDataset(uri, **options)
-    except ValueError as exc:
-        # PyLance 15 maps DatasetNotFound to ValueError.
-        if str(exc).startswith("Dataset at path ") and " was not found:" in str(exc):
-            return None
-        raise
+def with_resolved_uri(dataset: "LanceDataset") -> "LanceDataset":
+    # PyLance 15 pickles the input URI even when a tag checked out another branch.
+    resolved = copy(dataset)
+    resolved._uri = resolved._ds._reconfigure().uri
+    return resolved
 
 
 def normalize_initial_bases(
@@ -110,39 +75,6 @@ def normalize_initial_bases(
         seen_ids.add(spec["id"])
 
     return specs
-
-
-def resolve_write_bases(
-    specs: Optional[list[dict[str, Any]]],
-    targets: Optional[list[str]],
-    uri: Optional[str],
-    destination: Optional[str],
-) -> Optional[list[str]]:
-    """Resolve paths in fresh driver specs and their selectors together."""
-    paths: dict[str, str] = {}
-    for spec in specs or []:
-        path = spec["path"]
-        spec["path"] = _absolute_uri(path)
-        paths[path] = spec["path"]
-    if uri is not None and destination is not None:
-        paths[os.fspath(uri)] = destination
-    return [paths.get(ref, ref) for ref in targets] if targets is not None else None
-
-
-def copy_base_store_params(
-    params: Optional[dict[str, dict[str, Any]]], *, creating_bases: bool
-) -> Optional[dict[str, dict[str, Any]]]:
-    if params is None:
-        return None
-    # Newly registered local bases get an absolute path. Lance looks up their
-    # store options by the exact string persisted in the manifest.
-    copied = {
-        (_absolute_uri(path) if creating_bases else path): deepcopy(options)
-        for path, options in params.items()
-    }
-    if len(copied) != len(params):
-        raise ValueError("Multiple base-store bindings resolve to the same local path")
-    return copied
 
 
 def materialize_initial_bases(
@@ -393,277 +325,6 @@ def get_namespace_kwargs(
             kwargs["storage_options_provider"] = provider
 
     return kwargs
-
-
-def open_dataset(
-    uri: Optional[str],
-    storage_options: Optional[dict[str, Any]],
-    namespace_impl: Optional[str],
-    namespace_properties: Optional[dict[str, str]],
-    table_id: Optional[list[str]],
-    *,
-    dataset_options: Optional[dict[str, Any]] = None,
-    **options: Any,
-) -> "lance.LanceDataset":
-    import lance
-
-    if (namespace_impl is None) != (table_id is None):
-        raise ValueError("namespace_impl and table_id must be provided together")
-    if namespace_properties is not None and namespace_impl is None:
-        raise ValueError("namespace_properties requires namespace_impl and table_id")
-    validate_uri_or_namespace(uri, namespace_impl, table_id)
-    kwargs = dict(dataset_options or {})
-    kwargs.update(options, uri=uri, storage_options=storage_options)
-    kwargs.update(get_namespace_kwargs(namespace_impl, namespace_properties, table_id))
-    dataset = lance.dataset(**kwargs)
-    # PyLance 15's as-of reopen drops the Python scanner defaults.
-    if (
-        kwargs.get("asof") is not None
-        and kwargs.get("default_scan_options") is not None
-    ):
-        dataset._default_scan_options = kwargs["default_scan_options"]
-    return dataset
-
-
-@dataclass(frozen=True)
-class DatasetAnchor:
-    """Open the branch and version selected by the driver on each worker."""
-
-    uri: str = field(repr=False)
-    version: int
-    options: dict[str, Any] = field(repr=False)
-    namespace_impl: Optional[str] = field(default=None, repr=False)
-    namespace_properties: Optional[dict[str, str]] = field(default=None, repr=False)
-    table_id: Optional[list[str]] = field(default=None, repr=False)
-
-    managed_branch: Optional[tuple[str, str]] = field(default=None, repr=False)
-    relative_base_cwd: Optional[str] = field(default=None, repr=False)
-
-    @classmethod
-    def from_dataset(
-        cls,
-        ds: "lance.LanceDataset",
-        namespace_impl: Optional[str] = None,
-        namespace_properties: Optional[dict[str, str]] = None,
-        table_id: Optional[list[str]] = None,
-        **open_options: Any,
-    ) -> "DatasetAnchor":
-        reconnect = any(
-            value is not None
-            for value in (namespace_impl, namespace_properties, table_id)
-        )
-        if reconnect:
-            if ds._namespace_client is None:
-                raise ValueError(
-                    "Namespace arguments require a namespace-backed dataset"
-                )
-            if table_id != ds._table_id or namespace_impl is None:
-                raise ValueError(
-                    "Pass namespace_impl, namespace_properties and the dataset's "
-                    "table_id so workers can reconnect to its namespace"
-                )
-            client = get_or_create_namespace(namespace_impl, namespace_properties)
-            if client is not ds._namespace_client and (
-                client is None
-                or client.namespace_id() != ds._namespace_client.namespace_id()
-            ):
-                raise ValueError("The dataset and worker namespace must match")
-        # PyLance 15 retains the input URI after a cross-branch checkout.
-        # The native handle exposes the resolved branch URI on reconfiguration.
-        uri = _absolute_uri(ds._ds._reconfigure().uri)
-        managed = ds._namespace_client_managed_versioning
-        managed_branch = None
-        if managed and "/tree/" in uri.replace("\\", "/"):
-            root = ds.checkout_version((None, None))
-            root_uri = _absolute_uri(root._ds._reconfigure().uri)
-            if root_uri != uri:
-                # Managed branch lookups use the table root and branch name.
-                root_path = urlsplit(root_uri.replace("\\", "/")).path.rstrip("/")
-                path = urlsplit(uri.replace("\\", "/")).path
-                prefix = root_path + "/tree/"
-                if not path.startswith(prefix):
-                    raise ValueError(
-                        "The managed branch does not belong to the planned table"
-                    )
-                managed_branch = (root_uri, path[len(prefix) :])
-        raw_client = ds._namespace_client is not None and not reconnect
-        if raw_client and managed:
-            from lance.namespace import DirectoryNamespace
-
-            # Only the built-in directory namespace resolves versions at the branch URI.
-            if type(ds._namespace_client) is not DirectoryNamespace:
-                raise ValueError(
-                    "Pass namespace_impl, namespace_properties and table_id "
-                    "to read this managed snapshot on workers"
-                )
-        return cls(
-            uri=uri,
-            version=ds.version,
-            options=deepcopy(
-                {
-                    "storage_options": ds.latest_storage_options()
-                    if raw_client
-                    else ds.initial_storage_options,
-                    "base_store_params": ds._base_store_params,
-                    "read_params": ds._read_params,
-                    "default_scan_options": ds._default_scan_options,
-                    "namespace_client_managed_versioning": managed and reconnect,
-                    **open_options,
-                }
-            ),
-            namespace_impl=namespace_impl,
-            namespace_properties=deepcopy(namespace_properties),
-            table_id=deepcopy(table_id),
-            managed_branch=managed_branch,
-            relative_base_cwd=os.getcwd()
-            if any(
-                not urlsplit(b.path).scheme and not os.path.isabs(b.path)
-                for b in ds.base_paths().values()
-            )
-            else None,
-        )
-
-    def open(
-        self, driver: Optional["lance.LanceDataset"] = None
-    ) -> "lance.LanceDataset":
-        import lance
-
-        if self.relative_base_cwd is not None and os.getcwd() != self.relative_base_cwd:
-            raise RuntimeError(
-                "The planned snapshot has a relative base in a different working directory"
-            )
-        options = {
-            **self.options,
-            **get_namespace_kwargs(
-                self.namespace_impl, self.namespace_properties, self.table_id
-            ),
-        }
-        if driver is not None and driver._namespace_client is not None:
-            options.update(
-                namespace_client=driver._namespace_client,
-                table_id=driver._table_id,
-                namespace_client_managed_versioning=driver._namespace_client_managed_versioning,
-            )
-        if self.managed_branch is not None and options.get(
-            "namespace_client_managed_versioning"
-        ):
-            root_uri, branch = self.managed_branch
-            root = lance.LanceDataset(root_uri, **options)
-            selected = root.checkout_version((branch, self.version))
-            if selected.version != self.version:
-                raise RuntimeError(
-                    f"Namespace returned version {selected.version} for "
-                    f"branch {branch!r}, expected {self.version}"
-                )
-            return selected
-        return lance.LanceDataset(self.uri, version=self.version, **options)
-
-
-def share_anchor(anchor: DatasetAnchor) -> Any:
-    import ray
-
-    return ray.put(anchor)
-
-
-def _store_location_options(options: dict[str, Any]) -> dict[str, Any]:
-    # Include unknown options: a provider can use them to select a backend.
-    # Plain credentials and HTTP timeouts may change between the two stages.
-    runtime_only = {
-        "access_key_id",
-        "aws_access_key_id",
-        "secret_access_key",
-        "aws_secret_access_key",
-        "token",
-        "aws_token",
-        "session_token",
-        "aws_session_token",
-        "google_storage_token",
-        "bearer_token",
-        "azure_storage_token",
-        "azure_storage_account_key",
-        "connect_timeout",
-        "timeout",
-    }
-    bound = {}
-    for name, value in options.items():
-        if name.lower() in runtime_only:
-            continue
-        if name.lower() in {"google_service_account_key", "service_account_key"}:
-            # GCS credentials can include the object-store URL. Retain all
-            # fields except the signing identity when comparing inline JSON.
-            try:
-                account = json.loads(value)
-            except (TypeError, ValueError):
-                account = None
-            if isinstance(account, dict):
-                value = {
-                    k: v
-                    for k, v in account.items()
-                    if k not in {"private_key", "private_key_id", "client_email"}
-                }
-                if not value:
-                    continue
-        bound[name] = value
-    return bound
-
-
-def fragment_target_id(
-    uri: str,
-    anchor: Optional[DatasetAnchor],
-    mode: str,
-    initial_bases: Optional[list[dict[str, Any]]],
-    storage_options: Optional[dict[str, Any]],
-    base_store_params: Optional[dict[str, dict[str, Any]]],
-    dataset: Optional["lance.LanceDataset"] = None,
-) -> bytes:
-    """Identify the physical destination and field-ID plan used for staging."""
-    # Lance overlays base_<id>.<option> on shared options unless the caller
-    # supplied an exact base URI binding, even an empty binding.
-    scoped: dict[int, dict[str, Any]] = {}
-    shared: dict[str, Any] = {}
-    for name, value in (storage_options or {}).items():
-        scope = re.fullmatch(r"base_([0-9]+)\.(.+)", name)
-        if scope:
-            scoped.setdefault(int(scope[1]), {})[scope[2]] = value
-        else:
-            shared[name] = value
-    bases = (
-        [(b.id, b.path, b.is_dataset_root) for b in dataset.base_paths().values()]
-        if dataset is not None
-        else [(b["id"], b["path"], b["is_dataset_root"]) for b in initial_bases or []]
-    )
-    exact = base_store_params or {}
-    # Lance records numeric base IDs in data files. Names only select a base
-    # while staging. Once the table exists, its manifest contains the mapping.
-    key = (
-        _normalize_location(_absolute_uri(uri)),
-        mode if anchor else "create",
-        (_normalize_location(anchor.uri), anchor.version) if anchor else None,
-        sorted(
-            (
-                base_id,
-                _normalize_location(_absolute_uri(path)),
-                root,
-                _store_location_options(
-                    exact.get(path, {**shared, **scoped.get(base_id, {})})
-                ),
-            )
-            for base_id, path, root in bases
-        ),
-        _store_location_options(shared),
-    )
-    return sha256(json.dumps(key, sort_keys=True).encode()).digest()
-
-
-def open_anchor(anchor_or_ref: Any) -> "lance.LanceDataset":
-    import ray
-
-    anchor: DatasetAnchor = (
-        ray.get(anchor_or_ref)
-        if isinstance(anchor_or_ref, ray.ObjectRef)
-        else anchor_or_ref
-    )
-    return anchor.open()
 
 
 def get_write_fragments_kwargs(
