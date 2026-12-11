@@ -38,6 +38,7 @@ from .utils import (
     get_or_create_namespace,
     materialize_initial_bases,
     normalize_initial_bases,
+    resolve_write_bases,
 )
 
 if TYPE_CHECKING:
@@ -218,6 +219,7 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
         if initial_bases and mode != "create":
             raise ValueError("'initial_bases' can only be used with mode='create'")
 
+        self.initial_bases = normalize_initial_bases(initial_bases)
         merged_storage_options = deepcopy(storage_options) if storage_options else {}
         namespace_properties = deepcopy(namespace_properties)
         table_id = deepcopy(table_id)
@@ -261,10 +263,14 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
 
             if ns_storage_options:
                 merged_storage_options.update(ns_storage_options)
-            self.uri = _resolve_table_location(uri, ns_location, table_id)
+            location = _resolve_table_location(uri, ns_location, table_id)
         else:
             self.table_id = None
-            self.uri = _absolute_uri(uri) if uri is not None else None
+            location = uri
+        self.uri = _absolute_uri(location) if location is not None else None
+        self.target_bases = resolve_write_bases(
+            self.initial_bases, target_bases, uri or location, self.uri
+        )
 
         self.schema = schema
         self.mode = mode
@@ -275,8 +281,6 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
         self.base_store_params = copy_base_store_params(
             base_store_params, creating_bases=bool(initial_bases)
         )
-        self.initial_bases = normalize_initial_bases(initial_bases)
-        self.target_bases = deepcopy(target_bases)
 
     @property
     def namespace_kwargs(self) -> dict[str, Any]:

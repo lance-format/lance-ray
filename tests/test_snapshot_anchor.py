@@ -180,7 +180,7 @@ def test_writer_keeps_driver_base_and_storage_options(
     other = tmp_path / "worker"
     other.mkdir()
     monkeypatch.chdir(tmp_path)
-    bases = [DatasetBasePath(id=1, name="ext", path="ext")]
+    bases = [DatasetBasePath(id=1, name="archive", path="ext")]
     options = {"aws_endpoint": "https://planned"}
     per_base = {"ext": {"aws_endpoint": "https://planned-base"}}
     writer = LanceFragmentWriter(
@@ -205,6 +205,28 @@ def test_writer_keeps_driver_base_and_storage_options(
     )
     sink.on_write_complete([sink.write([staged], None)])
     assert _ids(Path(path)) == [22]
+    assert lance.dataset(path).get_fragments()[0].data_files()[0].base_id == 1
+
+
+@pytest.mark.parametrize(
+    ("selector", "base_id"), [("./parts", 1), ("archive", 1), ("./items", None)]
+)
+def test_write_lance_resolves_driver_base_selectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str, base_id: int | None
+) -> None:
+    import ray
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parts").mkdir()
+    lr.write_lance(
+        ray.data.from_arrow(pa.table({"id": [22]})),
+        "./items",
+        initial_bases=[DatasetBasePath(id=1, name="archive", path="./parts")],
+        target_bases=[selector],
+    )
+    dataset = lance.dataset("./items")
+    assert dataset.to_table().to_pylist() == [{"id": 22}]
+    assert dataset.get_fragments()[0].data_files()[0].base_id == base_id
 
 
 def test_existing_relative_base_requires_driver_working_directory(

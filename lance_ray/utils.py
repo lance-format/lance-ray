@@ -93,9 +93,7 @@ def normalize_initial_bases(
             next_auto_id += 1
         specs.append(
             {
-                "path": _absolute_uri(
-                    base["path"] if isinstance(base, dict) else base.path
-                ),
+                "path": base["path"] if isinstance(base, dict) else base.path,
                 "name": base.get("name") if isinstance(base, dict) else base.name,
                 "is_dataset_root": is_root,
                 "id": assigned_id,
@@ -112,6 +110,23 @@ def normalize_initial_bases(
         seen_ids.add(spec["id"])
 
     return specs
+
+
+def resolve_write_bases(
+    specs: Optional[list[dict[str, Any]]],
+    targets: Optional[list[str]],
+    uri: Optional[str],
+    destination: Optional[str],
+) -> Optional[list[str]]:
+    """Resolve paths in fresh driver specs and their selectors together."""
+    paths: dict[str, str] = {}
+    for spec in specs or []:
+        path = spec["path"]
+        spec["path"] = _absolute_uri(path)
+        paths[path] = spec["path"]
+    if uri is not None and destination is not None:
+        paths[os.fspath(uri)] = destination
+    return [paths.get(ref, ref) for ref in targets] if targets is not None else None
 
 
 def copy_base_store_params(

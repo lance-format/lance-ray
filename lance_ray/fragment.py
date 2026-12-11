@@ -46,6 +46,7 @@ from .utils import (
     get_write_fragments_kwargs,
     materialize_initial_bases,
     normalize_initial_bases,
+    resolve_write_bases,
 )
 
 # pickle.loads reads one object and ignores trailing bytes. Keep the public
@@ -526,6 +527,9 @@ class LanceFragmentWriter:
                 "Cannot create fragments for an existing dataset in create mode"
             )
         self.initial_bases = normalize_initial_bases(initial_bases)
+        self.target_bases = resolve_write_bases(
+            self.initial_bases, target_bases, uri, self.uri
+        )
         self._target_id = fragment_target_id(
             self.uri,
             self._anchor,
@@ -545,7 +549,6 @@ class LanceFragmentWriter:
         self.enable_stable_row_ids = enable_stable_row_ids
         self.storage_options = storage_options
         self.base_store_params = base_store_params
-        self.target_bases = deepcopy(target_bases)
         self.target_all_bases = target_all_bases
         self.external_blob_mode = external_blob_mode
         self.allow_external_blob_outside_bases = allow_external_blob_outside_bases

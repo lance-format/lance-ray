@@ -24,7 +24,6 @@ from .utils import (
     APPEND_URI_NAMESPACE_CONFLICT,
     DatasetAnchor,
     has_namespace_params,
-    normalize_initial_bases,
     open_anchor,
     open_dataset,
     share_anchor,
@@ -274,7 +273,6 @@ def write_lance(
         allow_external_blob_outside_bases=allow_external_blob_outside_bases,
         stacklevel=2,
     )
-    initial_bases = normalize_initial_bases(initial_bases)
     if data_storage_version is None:
         write_schema = schema
         if write_schema is None:
