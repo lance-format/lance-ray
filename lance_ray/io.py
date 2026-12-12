@@ -17,6 +17,7 @@ from lance.udf import BatchUDF
 from ray.data import Dataset, read_datasource
 from ray.util.multiprocessing import Pool
 
+from ._rowaddr import addresses_match_fragment, integer_column, with_fragment_ids
 from .datasink import LanceDatasink
 from .datasource import LanceDatasource
 from .fragment import prepare_fragment_write_options
@@ -772,16 +773,6 @@ def add_columns(
     )
 
 
-def _derive_fragid_from_rowaddr(batch: pa.Table) -> pa.Table:
-    # pyarrow-stubs has no overload for shifting an array by a plain Python
-    # int, and types the result as a scalar.
-    fragid = cast(
-        "pa.ChunkedArray[Any]",
-        pc.cast(pc.shift_right(batch.column("_rowaddr"), 32), pa.uint64()),
-    )
-    return batch.append_column("_fragid", fragid)
-
-
 _COMMIT_MAX_RETRIES = 3
 _COMMIT_RETRY_DELAY_S = 1.0
 
@@ -1025,6 +1016,7 @@ def merge_columns_from(
     The Ray Dataset **must** contain ``_rowaddr`` (and optionally ``_fragid``;
     if absent it will be auto-derived). Every fragment in the target Lance
     dataset must be represented unless ``require_full_coverage=False``.
+    Each represented fragment must include exactly one address for every live row.
 
     The implementation uses Ray's distributed ``groupby("_fragid").map_groups``
     so that per-fragment data stays on workers and the driver only collects
@@ -1080,7 +1072,7 @@ def merge_columns_from(
 
     if "_fragid" not in ray_schema.names:
         ds = ds.map_batches(
-            _derive_fragid_from_rowaddr,  # type: ignore[arg-type]
+            with_fragment_ids,  # type: ignore[arg-type]
             batch_format="pyarrow",
         )
         ray_schema = ds.schema()
@@ -1130,7 +1122,10 @@ def merge_columns_from(
                 }
             )
 
-        frag_id = int(group.column("_fragid")[0].as_py())
+        frag_value = integer_column(group, "_fragid")[0].as_py()
+        if frag_value is None or not 0 <= frag_value < (1 << 32):
+            raise ValueError(f"Invalid _fragid {frag_value}")
+        frag_id = int(frag_value)
 
         order = pc.sort_indices(group, sort_keys=[("_rowaddr", "ascending")])
         sorted_group = group.take(order)
@@ -1153,6 +1148,12 @@ def merge_columns_from(
         new_data_schema = new_data.schema
 
         if new_data.num_rows == frag_row_count:
+            if not addresses_match_fragment(
+                fragment, integer_column(sorted_group, "_rowaddr"), _batch_size
+            ):
+                raise ValueError(
+                    f"_rowaddr must match every live row exactly once in fragment {frag_id}"
+                )
             reader = pa.RecordBatchReader.from_batches(
                 new_data_schema,
                 new_data.to_batches(max_chunksize=_batch_size),

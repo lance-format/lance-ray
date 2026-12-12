@@ -6,7 +6,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Optional, cast
 
 import pyarrow as pa
-import pyarrow.compute as pc
 from ray.data._internal.util import _check_import, call_with_retry
 from ray.data.block import BlockMetadata
 from ray.data.context import DataContext
@@ -347,6 +346,8 @@ def _read_fragments(
     NOTE: Use fragment ids, instead of fragments as parameter, because pickling
     :class:`lance.LanceFragment` is expensive.
     """
+    from ._rowaddr import with_fragment_ids
+
     # Resolve fragments
     fragments = [lance_ds.get_fragment(id) for id in fragment_ids]
 
@@ -381,14 +382,7 @@ def _read_fragments(
                 )
 
         if with_metadata and "_rowaddr" in table.column_names:
-            rowaddr_col = table.column("_rowaddr")
-            # pyarrow-stubs has no overload for shifting an array by a
-            # plain Python int, and types the result as a scalar.
-            fragid_values = cast(
-                "pa.ChunkedArray[Any]",
-                pc.cast(pc.shift_right(rowaddr_col, 32), pa.uint64()),
-            )
-            table = table.append_column("_fragid", fragid_values)
+            table = with_fragment_ids(table)
 
         if not with_metadata:
             for col in ("_rowaddr", "_fragid"):
