@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Iterator
-from functools import partial
-from typing import TYPE_CHECKING, Any, Optional, cast
+from functools import cached_property, partial
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -13,11 +13,7 @@ from ray.data.context import DataContext
 from ray.data.datasource import Datasource
 from ray.data.datasource.datasource import ReadTask
 
-from .utils import (
-    array_split,
-    get_namespace_kwargs,
-    get_or_create_namespace,
-)
+from .utils import array_split, get_namespace_kwargs
 
 if TYPE_CHECKING:
     import lance
@@ -26,6 +22,97 @@ if TYPE_CHECKING:
 # pylance 15 returns Blob v2 bytes as LargeBinary with this unnamed extension
 # marker. A named Arrow extension carries ARROW:extension:name as well.
 _BLOB_V2_SCAN_METADATA = {b"ARROW:extension:metadata": b""}
+
+
+class _FragmentSnapshot(NamedTuple):
+    uri: str
+    version: int
+    branch: str | None
+    storage_options: dict[str, str] | None
+    namespace_impl: str | None
+    namespace_properties: dict[str, str] | None
+    table_id: list[str] | None
+    managed_versioning: bool
+    base_store_params: dict[str, dict[str, Any]] | None
+
+    def open(
+        self,
+        manifest: bytes | None = None,
+        dataset_options: dict[str, Any] | None = None,
+    ) -> lance.LanceDataset:
+        import lance
+
+        kwargs = dict(dataset_options or {})
+        kwargs.pop("asof", None)
+        kwargs.update(
+            get_namespace_kwargs(
+                self.namespace_impl, self.namespace_properties, self.table_id
+            )
+        )
+        kwargs.update(uri=self.uri, storage_options=self.storage_options)
+        if self.base_store_params:
+            kwargs["base_store_params"] = self.base_store_params
+        kwargs["namespace_client_managed_versioning"] = self.managed_versioning
+        if self.branch is not None:
+            # The namespace client is bound to the table root, including when
+            # the tag points into a branch with its own version numbers.
+            kwargs.pop("version", None)
+            root = lance.LanceDataset(**kwargs)
+            return root.checkout_version((self.branch, self.version))
+        kwargs.update(version=self.version, serialized_manifest=manifest)
+        return lance.LanceDataset(**kwargs)
+
+
+def _plan_fragment_snapshot(
+    uri: str | None,
+    storage_options: dict[str, str] | None,
+    namespace_impl: str | None,
+    namespace_properties: dict[str, str] | None,
+    table_id: list[str] | None,
+    base_store_params: dict[str, dict[str, Any]] | None = None,
+    dataset_options: dict[str, Any] | None = None,
+) -> tuple[lance.LanceDataset, _FragmentSnapshot]:
+    import lance
+
+    table_id = table_id.copy() if table_id is not None else None
+    namespace_properties = dict(namespace_properties or {})
+    storage_options = storage_options.copy() if storage_options is not None else None
+    kwargs = dict(dataset_options or {})
+    kwargs.update(uri=uri, storage_options=storage_options)
+    kwargs.update(get_namespace_kwargs(namespace_impl, namespace_properties, table_id))
+    if base_store_params:
+        base_store_params = {uri: dict(opts) for uri, opts in base_store_params.items()}
+        kwargs["base_store_params"] = base_store_params
+    version = kwargs.get("version")
+    branch = None
+    if isinstance(version, str):
+        kwargs.pop("version")
+        kwargs.pop("asof", None)
+        root = lance.dataset(**kwargs)
+        tag = root.tags.get(version)
+        # A table's location may itself point to a branch. A tag on main
+        # must stay distinguishable from a version relative to that location.
+        branch = tag["branch"] or "main"
+        planned = root.checkout_version((branch, tag["version"]))
+    else:
+        planned = lance.dataset(**kwargs)
+    # PyLance extracts per-base options from its native store configuration.
+    # Keep the original base_<id> entries when recreating the worker store.
+    options = {
+        **(planned.initial_storage_options or {}),
+        **(planned._storage_options or {}),
+    }
+    return planned, _FragmentSnapshot(
+        planned.uri,
+        planned.version,
+        branch,
+        options or None,
+        namespace_impl,
+        namespace_properties,
+        table_id,
+        planned._namespace_client_managed_versioning,
+        base_store_params,
+    )
 
 
 class LanceDatasource(Datasource):
@@ -86,9 +173,6 @@ class LanceDatasource(Datasource):
         self._namespace_impl = namespace_impl
         self._namespace_properties = namespace_properties
 
-        # Construct namespace from impl and properties (cached per worker)
-        self._namespace = get_or_create_namespace(namespace_impl, namespace_properties)
-
         match = []
         match.extend(self.READ_FRAGMENTS_ERRORS_TO_RETRY)
         match.extend(DataContext.get_current().retried_io_errors)
@@ -101,31 +185,42 @@ class LanceDatasource(Datasource):
         self._fragment_ids = set(fragment_ids) if fragment_ids else None
         self._with_metadata = with_metadata
 
-        self._lance_ds: Optional[lance.LanceDataset] = None
+        self._snapshot: _FragmentSnapshot | None = None
         self._fragments: Optional[list[lance.LanceFragment]] = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        # Older Ray releases serialize the datasource along with grouped reads.
+        # PyLance pickles native handles without the namespace commit handler.
+        state = self.__dict__.copy()
+        plan = state.pop("_plan", None)
+        if plan is not None:
+            state["_snapshot"] = plan[1]
+        state["_fragments"] = None
+        return state
+
+    @cached_property
+    def _plan(self) -> tuple[lance.LanceDataset, _FragmentSnapshot]:
+        if self._snapshot is not None:
+            return self._snapshot.open(
+                dataset_options=self._dataset_options
+            ), self._snapshot
+        return _plan_fragment_snapshot(
+            self._uri,
+            self._storage_options,
+            self._namespace_impl,
+            self._namespace_properties,
+            self._table_id,
+            self._base_store_params,
+            self._dataset_options,
+        )
 
     @property
     def lance_dataset(self) -> lance.LanceDataset:
-        if self._lance_ds is None:
-            import lance
+        return self._plan[0]
 
-            dataset_options = self._dataset_options.copy()
-            dataset_options["uri"] = self._uri
-            dataset_options["storage_options"] = self._storage_options
-            ns_kwargs = get_namespace_kwargs(
-                self._namespace_impl, self._namespace_properties, self._table_id
-            )
-            dataset_options.update(ns_kwargs)
-            base_store_params_kwargs: dict[str, Any] = {}
-            if self._base_store_params:
-                base_store_params_kwargs = {
-                    "base_store_params": self._base_store_params
-                }
-            self._lance_ds = lance.dataset(
-                **dataset_options,
-                **base_store_params_kwargs,
-            )
-        return self._lance_ds
+    @property
+    def fragment_snapshot(self) -> _FragmentSnapshot:
+        return self._plan[1]
 
     @property
     def fragments(self) -> list[lance.LanceFragment]:
@@ -137,16 +232,6 @@ class LanceDatasource(Datasource):
                 ]
             self._fragments = fragments
         return self._fragments
-
-    def _get_storage_options(self) -> Optional[dict[str, str]]:
-        dataset = self.lance_dataset
-        try:
-            return dataset.initial_storage_options
-        except AttributeError:
-            # pylance < 5 only exposes the private attribute.
-            return cast(
-                Optional[dict[str, str]], getattr(dataset, "_storage_options", None)
-            )
 
     def _get_serialized_manifest(self) -> Optional[bytes]:
         try:
@@ -166,14 +251,8 @@ class LanceDatasource(Datasource):
         # We pass namespace_impl/properties/table_id instead of the provider object
         # because namespace objects are not serializable. Workers will reconstruct
         # the namespace and provider using these serializable parameters.
-        dataset_uri = self.lance_dataset.uri
-        dataset_version = self.lance_dataset.version
-        dataset_storage_options = self._get_storage_options()
+        snapshot = self.fragment_snapshot
         serialized_manifest = self._get_serialized_manifest()
-        namespace_impl = self._namespace_impl
-        namespace_properties = self._namespace_properties
-        table_id = self._table_id
-        base_store_params = self._base_store_params
 
         for fragments in array_split(self.fragments, parallelism):
             if len(fragments) == 0:
@@ -218,14 +297,8 @@ class LanceDatasource(Datasource):
                 partial(
                     _read_fragments_with_retry,
                     fragment_ids,
-                    dataset_uri,
-                    dataset_version,
-                    dataset_storage_options,
+                    snapshot,
                     serialized_manifest,
-                    namespace_impl,
-                    namespace_properties,
-                    table_id,
-                    base_store_params,
                     self._scanner_options,
                     self._retry_params,
                     self._with_metadata,
@@ -254,38 +327,13 @@ class LanceDatasource(Datasource):
 
 def _read_fragments_with_retry(
     fragment_ids: list[int],
-    uri: str,
-    version: int,
-    storage_options: Optional[dict[str, str]],
+    snapshot: _FragmentSnapshot,
     manifest: Optional[bytes],
-    namespace_impl: Optional[str],
-    namespace_properties: Optional[dict[str, str]],
-    table_id: Optional[list[str]],
-    base_store_params: Optional[dict[str, dict[str, Any]]],
     scanner_options: dict[str, Any],
     retry_params: dict[str, Any],
     with_metadata: bool = False,
 ) -> Iterator[pa.Table]:
-    namespace_kwargs = get_namespace_kwargs(
-        namespace_impl, namespace_properties, table_id
-    )
-    base_store_params_kwargs: dict[str, Any] = {}
-    if base_store_params:
-        base_store_params_kwargs = {"base_store_params": base_store_params}
-
-    import lance
-
-    ds_kwargs: dict[str, Any] = {
-        "uri": uri,
-        "version": version,
-        "storage_options": storage_options,
-    }
-    if manifest is not None:
-        ds_kwargs["serialized_manifest"] = manifest
-    ds_kwargs.update(namespace_kwargs)
-    ds_kwargs.update(base_store_params_kwargs)
-
-    lance_ds = lance.LanceDataset(**ds_kwargs)
+    lance_ds = snapshot.open(manifest)
 
     return call_with_retry(
         partial(
