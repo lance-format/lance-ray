@@ -15,13 +15,10 @@ import pyarrow.compute as pc
 import ray
 from lance.dataset import LanceDataset
 
+from ._namespace_table import NamedTableSnapshot, open_named_table_for_workers
 from .field_path import canonical_field_path, resolve_arrow_field_path
 from .pool import get_or_create_pool
-from .utils import (
-    get_namespace_kwargs,
-    resolve_namespace_table,
-    validate_uri_or_namespace,
-)
+from .utils import validate_uri_or_namespace
 
 if TYPE_CHECKING:
     import lance
@@ -57,13 +54,6 @@ def _dataset_load_kwargs(
     if block_size is not None:
         kwargs["block_size"] = block_size
     return kwargs
-
-
-def _get_dataset_storage_options(dataset: LanceDataset) -> dict[str, Any]:
-    try:
-        return dataset.initial_storage_options or {}
-    except AttributeError:
-        return getattr(dataset, "_storage_options", None) or {}
 
 
 def _get_fragment_id(fragment: Any) -> int:
@@ -227,7 +217,10 @@ def _pack_search_plan_units(
 
 @lru_cache(maxsize=16)
 def _load_pickled_dataset(pickled_dataset: bytes) -> LanceDataset:
-    return cast(LanceDataset, pickle.loads(pickled_dataset))
+    source = pickle.loads(pickled_dataset)
+    if isinstance(source, NamedTableSnapshot):
+        return source.open()
+    return cast(LanceDataset, source)
 
 
 @lru_cache(maxsize=16)
@@ -685,30 +678,19 @@ def vector_search(
         base_scanner_options["filter"] = filter
     base_scanner_options["fast_search"] = fast_search
 
-    merged_storage_options: dict[str, Any] = {}
-    if storage_options:
-        merged_storage_options.update(storage_options)
-
+    snapshot = None
     if isinstance(uri, str | type(None)):
         validate_uri_or_namespace(uri, namespace_impl, table_id)
-        uri, merged_storage_options = resolve_namespace_table(
-            uri, storage_options, namespace_impl, namespace_properties, table_id
+    if uri is None:
+        dataset, snapshot = open_named_table_for_workers(
+            storage_options, block_size, namespace_impl, namespace_properties, table_id
         )
-
-        dataset_uri = uri
-        namespace_kwargs = get_namespace_kwargs(
-            namespace_impl, namespace_properties, table_id
-        )
+    elif isinstance(uri, str):
         dataset = LanceDataset(
-            dataset_uri,
-            **_dataset_load_kwargs(
-                merged_storage_options, namespace_kwargs, block_size
-            ),
+            uri, **_dataset_load_kwargs(storage_options or {}, {}, block_size)
         )
     else:
         dataset = uri
-        if not merged_storage_options:
-            merged_storage_options.update(_get_dataset_storage_options(dataset))
 
     try:
         resolved_column = resolve_arrow_field_path(dataset.schema, column)
@@ -755,7 +737,7 @@ def vector_search(
         # Plan analysis returns before computing fallback distances.
         nearest = {**nearest, "metric": _get_index_metric(dataset, vector_index)}
 
-    pickled_dataset = pickle.dumps(dataset)
+    pickled_dataset = pickle.dumps(snapshot or dataset)
 
     try:
         with get_or_create_pool(
