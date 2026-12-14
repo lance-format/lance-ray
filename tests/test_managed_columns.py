@@ -285,8 +285,9 @@ def test_branch_location_column_workers_follow_tag_to_main(
     assert lance.dataset(branch.uri).to_table().equals(pa.table({"id": [10, 90]}))
 
 
-def test_branch_uri_merge_retry_stays_on_branch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("failure", ["transient", "concurrent_delete"])
+def test_branch_uri_merge_retry_preserves_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     main = lance.write_dataset(pa.table({"id": range(4)}), tmp_path / "t")
     branch = main.create_branch("features")
@@ -299,16 +300,27 @@ def test_branch_uri_merge_retry_stays_on_branch(
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            raise OSError("transient failure before commit")
+            if failure == "transient":
+                raise OSError("transient failure before commit")
+            lance.dataset(branch.uri).delete("id = 1")
         return commit(*args, **kwargs)
 
     monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(fail_once))
     monkeypatch.setattr(io, "_COMMIT_RETRY_DELAY_S", 0)
-    lr.merge_columns_from(branch.uri, ds=_row_input(), require_full_coverage=False)
-    assert attempts == 2
+
+    def merge() -> None:
+        lr.merge_columns_from(branch.uri, ds=_row_input(), require_full_coverage=False)
+
+    if failure == "concurrent_delete":
+        with pytest.raises(OSError, match="(?i)conflict"):
+            merge()
+        assert attempts == 1
+        expected = pa.table({"id": [0, 2, 3, 90]})
+    else:
+        merge()
+        assert attempts == 2
+        expected = pa.table(
+            {"id": [0, 1, 2, 3, 90], "extra": [100, 101, 102, 103, None]}
+        )
     assert lance.dataset(main.uri).to_table().equals(pa.table({"id": [0, 1, 2, 3, 80]}))
-    assert (
-        lance.dataset(branch.uri)
-        .to_table()
-        .equals(pa.table({"id": [0, 1, 2, 3, 90], "extra": [100, 101, 102, 103, None]}))
-    )
+    assert lance.dataset(branch.uri).to_table().equals(expected)

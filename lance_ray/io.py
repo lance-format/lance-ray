@@ -3,6 +3,7 @@ I/O operations for Lance-Ray integration.
 """
 
 import pickle
+import time
 from collections.abc import Callable, Iterator
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
@@ -749,41 +750,21 @@ _COMMIT_MAX_RETRIES = 3
 _COMMIT_RETRY_DELAY_S = 1.0
 
 
-def _commit_with_retry(
-    dataset: LanceDataset,
-    op: LanceOperation.Merge,
-    original_fragments: set[int],
-) -> None:
-    last_exc = None
+def _commit_with_retry(dataset: LanceDataset, op: LanceOperation.Merge) -> None:
+    read_version = dataset.version
     for attempt in range(_COMMIT_MAX_RETRIES):
         try:
-            LanceDataset.commit(dataset, op, read_version=dataset.version)
+            LanceDataset.commit(dataset, op, read_version=read_version)
             return
-        except Exception as exc:
-            last_exc = exc
-            if attempt < _COMMIT_MAX_RETRIES - 1:
-                import time
-
-                time.sleep(_COMMIT_RETRY_DELAY_S * (2**attempt))
-                try:
-                    current_ds = dataset.checkout_version(dataset.latest_version)
-                    current_fragments = {
-                        f.metadata.id for f in current_ds.get_fragments()
-                    }
-                    if current_fragments != original_fragments:
-                        raise ValueError(
-                            f"Concurrent write detected: fragment set changed from "
-                            f"{sorted(original_fragments)} to {sorted(current_fragments)}. "
-                            f"Cannot safely retry commit."
-                        ) from exc
-                    dataset = current_ds
-                except ValueError:
-                    raise
-                except Exception:
-                    pass
-    if last_exc is None:  # pragma: no cover - the loop always sets it
-        raise RuntimeError("Commit failed without raising an exception")
-    raise last_exc
+        except Exception:
+            # A delete can change the deletion vector without changing fragment
+            # IDs. Never replay the staged merge against a newer snapshot.
+            if (
+                attempt == _COMMIT_MAX_RETRIES - 1
+                or dataset.latest_version != read_version
+            ):
+                raise
+            time.sleep(_COMMIT_RETRY_DELAY_S * (2**attempt))
 
 
 @ray.remote
@@ -1219,7 +1200,7 @@ def _merge_columns_from(
     if snapshot.managed_versioning:
         LanceDataset.commit(lance_ds, op, read_version=snapshot.version)
         return
-    _commit_with_retry(lance_ds, op, fragments_in_lance)
+    _commit_with_retry(lance_ds, op)
 
 
 def _validate_write_args(
