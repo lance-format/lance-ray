@@ -27,6 +27,20 @@ commit to fail. A successful call creates a version even when no rows match,
 as in PyLance. For a namespace table, supply `namespace_impl`,
 `namespace_properties` and `table_id` in place of the URI.
 
+## Reading and backfilling by tag
+
+For tables with REST namespace-managed versioning, pass a tag in
+`dataset_options={"version": "release"}` to `read_lance` or in
+`read_version="release"` to `add_columns`, `add_columns_from` or
+`merge_columns_from`. The driver asks the namespace for the branch and
+version once per plan. Workers keep that snapshot even if the tag moves.
+If the lookup fails, the operation stops. Direct URI access still uses
+the tag in storage.
+
+Separate calls resolve the tag independently. When supplying rows to
+`merge_columns_from`, use the same source and target snapshot. Row
+addresses can repeat across branches.
+
 ## `add_columns`
 
 ```python

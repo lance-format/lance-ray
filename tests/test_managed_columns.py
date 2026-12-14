@@ -3,6 +3,7 @@
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import lance
 import lance_namespace as ln
@@ -107,6 +108,93 @@ def test_managed_merge_does_not_replay_unknown_commit(
     )
 
 
+@pytest.fixture
+def divergent_tags(managed: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    args, client, original = managed
+    dev = original.create_branch("dev")
+    dev.insert(pa.table({"id": [90]}))
+    main = lance.write_dataset(
+        pa.table({"id": [80]}), mode="append", namespace_client=client, table_id=["t"]
+    )
+    main.tags.create("release", main.version)
+    assert main.version == dev.version == 2
+    # The directory backend normally shares tags with storage. Model a
+    # catalog that independently points the same name at dev.
+    resolve = Mock(return_value=ln.GetTableTagVersionResponse(branch="dev", version=2))
+    monkeypatch.setattr(client, "get_table_tag_version", resolve)
+    return args, client, main, dev, resolve
+
+
+@pytest.mark.parametrize("tag", ["catalog_only", "release"])
+def test_read_managed_rest_tag(divergent_tags: Any, tag: str) -> None:
+    args, _, _, _, resolve = divergent_tags
+    rows = lr.read_lance(dataset_options={"version": tag}, **args)
+    assert sorted(row["id"] for row in rows.take_all()) == [*range(8), 90]
+    resolve.assert_called_once_with(ln.GetTableTagVersionRequest(id=["t"], tag=tag))
+
+
+@pytest.mark.parametrize(
+    "api", ["add_columns", "add_columns_from", "merge_columns_from"]
+)
+def test_managed_rest_tag_backfills_catalog_branch(
+    divergent_tags: Any, api: str
+) -> None:
+    args, client, main, dev, resolve = divergent_tags
+    args = dict(args, read_version="release")
+    before = client.retrieve_ops_metrics()["create_table_version"]
+    if api == "add_columns":
+        lr.add_columns(transform={"extra": "id + 100"}, concurrency=2, **args)
+    elif api == "add_columns_from":
+        lr.add_columns_from(
+            transform=lambda batch: {"extra": [v + 100 for v in batch["id"]]},
+            read_columns=["id"],
+            **args,
+        )
+    else:
+        source = dev.to_table(with_row_address=True)
+        assert source["_rowaddr"].equals(
+            main.to_table(with_row_address=True)["_rowaddr"]
+        )
+        ds = ray.data.from_arrow(
+            pa.table(
+                {"_rowaddr": source["_rowaddr"], "extra": pc.add(source["id"], 100)}
+            )
+        )
+        lr.merge_columns_from(ds=ds, **args)
+
+    root = _reader(args)
+    assert root.version == 2
+    assert root.to_table().equals(main.to_table())
+    physical = root.tags.get("release")
+    assert (physical["branch"], physical["version"]) == (None, 2)
+    result = root.checkout_version(("dev", None))
+    assert result.version == 3
+    ids = [*range(8), 90]
+    assert result.to_table().equals(
+        pa.table({"id": ids, "extra": [i + 100 for i in ids]})
+    )
+    assert root.checkout_version(("dev", 2)).to_table().equals(dev.to_table())
+    resolve.assert_called_once_with(
+        ln.GetTableTagVersionRequest(id=["t"], tag="release")
+    )
+    assert client.retrieve_ops_metrics()["create_table_version"] == before + 1
+
+
+@pytest.mark.parametrize("error", [ln.PermissionDeniedError, OSError])
+def test_managed_rest_tag_error_does_not_fall_back(
+    managed: Any, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    args, client, original = managed
+    original.tags.create("release", original.version)
+
+    monkeypatch.setattr(
+        client, "get_table_tag_version", Mock(side_effect=error("tag lookup failed"))
+    )
+    with pytest.raises(error, match="tag lookup failed"):
+        lr.add_columns(transform={"extra": "id + 100"}, read_version="release", **args)
+    assert client.retrieve_ops_metrics()["create_table_version"] == 1
+
+
 def test_managed_add_from_keeps_branch_when_tag_moves(
     managed: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -130,6 +218,7 @@ def test_managed_add_from_keeps_branch_when_tag_moves(
         **args,
     )
     root = _reader(args)
+    assert client.retrieve_ops_metrics()["get_table_tag_version"] == 1
     assert root.to_table().equals(pa.table({"id": [*range(8), 80]}))
     ids = [*range(8), 90]
     assert (

@@ -86,14 +86,28 @@ def _plan_fragment_snapshot(
     version = kwargs.get("version")
     branch = None
     if isinstance(version, str):
+        from lance.namespace import RestNamespace
+        from lance_namespace import GetTableTagVersionRequest
+
         kwargs.pop("version")
         kwargs.pop("asof", None)
         root = lance.dataset(**kwargs)
-        tag = root.tags.get(version)
+        client = kwargs.get("namespace_client")
+        if root._namespace_client_managed_versioning and isinstance(
+            client, RestNamespace
+        ):
+            # Storage may have no such tag, or point it at a different branch.
+            ref = client.get_table_tag_version(
+                GetTableTagVersionRequest(id=table_id, tag=version)
+            )
+            branch, resolved_version = ref.branch, ref.version
+        else:
+            tag = root.tags.get(version)
+            branch, resolved_version = tag["branch"], tag["version"]
         # A table's location may itself point to a branch. A tag on main
         # must stay distinguishable from a version relative to that location.
-        branch = tag["branch"] or "main"
-        planned = root.checkout_version((branch, tag["version"]))
+        branch = branch or "main"
+        planned = root.checkout_version((branch, resolved_version))
     else:
         planned = lance.dataset(**kwargs)
     # PyLance extracts per-base options from its native store configuration.
