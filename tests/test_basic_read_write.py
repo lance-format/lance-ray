@@ -3,6 +3,7 @@
 import os
 import sys
 import tempfile
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -275,6 +276,57 @@ class TestReadLance:
         """Test reading from non-existent path."""
         with pytest.raises((FileNotFoundError, OSError, Exception)):
             lr.read_lance("/path/that/does/not/exist")
+
+    @pytest.fixture
+    def two_fragment_path(self, temp_dir: str) -> str:
+        """Create a dataset whose fragments 0 and 1 hold ids 0-3 and 4-7."""
+        path = str(Path(temp_dir) / "two_fragments.lance")
+        ds = lance.write_dataset(
+            pa.table({"id": list(range(8))}), path, max_rows_per_file=4
+        )
+        assert {
+            fragment.fragment_id: fragment.to_table()["id"].to_pylist()
+            for fragment in ds.get_fragments()
+        } == {0: [0, 1, 2, 3], 1: [4, 5, 6, 7]}
+        return path
+
+    def test_read_lance_empty_fragment_ids_warns_and_reads_all(
+        self, two_fragment_path: str
+    ) -> None:
+        """An explicit ``[]`` still reads all fragments but warns the caller."""
+        with pytest.warns(FutureWarning, match="return zero rows") as record:
+            dataset = lr.read_lance(two_fragment_path, fragment_ids=[])
+
+        future_warnings = [w for w in record if w.category is FutureWarning]
+        assert len(future_warnings) == 1
+        message = str(future_warnings[0].message)
+        assert "omit fragment_ids or pass None" in message
+        # ``stacklevel`` attributes the warning to the caller of ``read_lance``.
+        assert future_warnings[0].filename == __file__
+        assert sorted(row["id"] for row in dataset.take_all()) == list(range(8))
+
+    @pytest.mark.parametrize(
+        ("fragment_ids_kwargs", "expected_ids"),
+        [
+            pytest.param({}, list(range(8)), id="omitted"),
+            pytest.param({"fragment_ids": None}, list(range(8)), id="none"),
+            pytest.param({"fragment_ids": [1]}, [4, 5, 6, 7], id="fragment-1"),
+            pytest.param({"fragment_ids": [999]}, [], id="no-match"),
+        ],
+    )
+    def test_read_lance_fragment_ids_without_warning(
+        self,
+        two_fragment_path: str,
+        fragment_ids_kwargs: dict[str, Any],
+        expected_ids: list[int],
+    ) -> None:
+        """Omission, ``None`` and nonempty lists read without a FutureWarning."""
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            dataset = lr.read_lance(two_fragment_path, **fragment_ids_kwargs)
+
+        assert [w for w in record if issubclass(w.category, FutureWarning)] == []
+        assert sorted(row["id"] for row in dataset.take_all()) == expected_ids
 
 
 class TestReadWrite:
