@@ -252,7 +252,7 @@ class TestAddColumnsFrom:
         assert uri == "s3://bucket-a/table-a.lance"
         assert storage_options == {"access_key_id": "local-ak"}
 
-    def test_namespace_args_preserved_for_read_lance(
+    def test_namespace_args_preserved_for_scan_and_merge(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         calls = {}
@@ -267,15 +267,20 @@ class TestAddColumnsFrom:
                 }
                 return self
 
-        def fake_read_lance(*args: Any, **kwargs: Any) -> "FakeRayDataset":
-            calls["read_lance"] = {"args": args, "kwargs": kwargs}
-            return FakeRayDataset()
+        planned, snapshot = object(), object()
+
+        def fake_source(*args: Any, **kwargs: Any) -> SimpleNamespace:
+            calls["source"] = {"args": args, "kwargs": kwargs}
+            return SimpleNamespace(lance_dataset=planned, fragment_snapshot=snapshot)
 
         def fake_merge_columns_from(*args: Any, **kwargs: Any) -> None:
             calls["merge_columns_from"] = {"args": args, "kwargs": kwargs}
 
-        monkeypatch.setattr("lance_ray.io.read_lance", fake_read_lance)
-        monkeypatch.setattr("lance_ray.io.merge_columns_from", fake_merge_columns_from)
+        monkeypatch.setattr("lance_ray.io.LanceDatasource", fake_source)
+        monkeypatch.setattr(
+            "lance_ray.io.read_datasource", lambda *a, **kw: FakeRayDataset()
+        )
+        monkeypatch.setattr("lance_ray.io._merge_columns_from", fake_merge_columns_from)
 
         def add_double(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
             return {"doubled": [int(x) * 2 for x in batch["value"]]}
@@ -288,8 +293,8 @@ class TestAddColumnsFrom:
             table_id=["lance_catalog", "sales", "orders"],
         )
 
-        read_kwargs = calls["read_lance"]["kwargs"]
-        assert calls["read_lance"]["args"] == (None,)
+        read_kwargs = calls["source"]["kwargs"]
+        assert calls["source"]["args"] == (None,)
         assert read_kwargs["namespace_impl"] == "rest"
         assert read_kwargs["namespace_properties"] == {
             "uri": "http://127.0.0.1:9101/lance"
@@ -298,10 +303,8 @@ class TestAddColumnsFrom:
         assert read_kwargs["storage_options"] == {"region": "us-east-1"}
         assert read_kwargs["with_metadata"] is True
 
-        merge_kwargs = calls["merge_columns_from"]["kwargs"]
-        assert calls["merge_columns_from"]["args"][0] is None
-        assert merge_kwargs["namespace_impl"] == "rest"
-        assert merge_kwargs["table_id"] == ["lance_catalog", "sales", "orders"]
+        assert calls["merge_columns_from"]["args"][0] is planned
+        assert calls["merge_columns_from"]["args"][1] is snapshot
 
     def test_uri_and_namespace_are_mutually_exclusive(self) -> None:
         def add_double(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
