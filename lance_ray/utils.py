@@ -125,6 +125,15 @@ def has_namespace_params(
     return namespace_impl is not None and table_id is not None
 
 
+#: Append extends an already registered table, so the namespace owns its
+#: location and a caller uri could not be honored. Shared by every entry point
+#: that rejects the combination so the wording cannot drift apart.
+APPEND_URI_NAMESPACE_CONFLICT = (
+    "For append mode, cannot provide both 'uri' and namespace parameters. "
+    "Use either 'uri' OR ('namespace_impl' + 'table_id')."
+)
+
+
 def validate_uri_or_namespace(
     uri: Optional[str],
     namespace_impl: Optional[str],

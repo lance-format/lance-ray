@@ -8,9 +8,11 @@ from unittest.mock import MagicMock, patch
 
 import lance
 import lance_ray as lr
+import pyarrow as pa
 import pytest
 import ray
-from lance.optimize import CompactionOptions
+from lance.lance import CompactionMetrics
+from lance.optimize import Compaction, CompactionOptions
 
 import pandas as pd
 
@@ -20,15 +22,6 @@ def temp_dir() -> Iterator[str]:
     """Create a temporary directory for testing."""
     with tempfile.TemporaryDirectory() as temp_dir:
         yield temp_dir
-
-
-def _compaction_options(**options: Any) -> CompactionOptions:
-    """Build a partial ``CompactionOptions``.
-
-    pylance declares the TypedDict as total even though every key is optional
-    at runtime, so a partial literal cannot be spelled out directly.
-    """
-    return cast(CompactionOptions, options)
 
 
 def create_dataset_with_fragments(
@@ -68,6 +61,94 @@ def create_dataset_with_fragments(
 class TestDistributedCompaction:
     """Test cases for distributed compaction functionality."""
 
+    @pytest.mark.parametrize("index_type", ["BTREE", "IVF_FLAT"])
+    def test_distributed_index_preserves_compaction(
+        self, tmp_path: Path, index_type: str
+    ) -> None:
+        """Index segments must leave adjacent small fragments mergeable (#5317)."""
+        dataset_path = str(tmp_path / "indexed_compaction.lance")
+        table = pa.table(
+            {
+                "id": range(800),
+                "value": range(800),
+                "vector": pa.array(
+                    [[float(i), float(i % 7)] for i in range(800)],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+            }
+        )
+        dataset = lance.write_dataset(
+            table, dataset_path, max_rows_per_file=100, max_rows_per_group=100
+        )
+        assert len(dataset.get_fragments()) == 8
+
+        if index_type == "BTREE":
+            # Equivalent column-index builds must align their coverage so that
+            # the intersection of both index layouts still permits compaction.
+            for column in ["id", "value"]:
+                dataset = lr.create_scalar_index(
+                    dataset_path,
+                    column=column,
+                    index_type="BTREE",
+                    name=f"{column}_idx",
+                    num_workers=2,
+                    num_segments=2,
+                )
+        else:
+            dataset = lr.create_index(
+                dataset_path,
+                column="vector",
+                index_type="IVF_FLAT",
+                name="vector_idx",
+                num_workers=2,
+                num_segments=2,
+                num_partitions=2,
+            )
+
+        for index in dataset.describe_indices():
+            assert sorted(
+                sorted(segment.fragment_ids) for segment in index.segments
+            ) == [
+                [0, 1, 2, 3],
+                [4, 5, 6, 7],
+            ]
+
+        def query_ids(dataset: lance.LanceDataset) -> list[int]:
+            if index_type == "BTREE":
+                scanner = dataset.scanner(
+                    filter="id >= 120 AND value < 130", columns=["id"]
+                )
+                assert "ScalarIndexQuery" in scanner.explain_plan()
+            else:
+                scanner = dataset.scanner(
+                    nearest={"column": "vector", "q": [123.0, 4.0], "k": 1},
+                    columns=["id"],
+                )
+                assert "ANNSubIndex" in scanner.explain_plan()
+            return sorted(cast(list[int], scanner.to_table()["id"].to_pylist()))
+
+        expected_ids = list(range(120, 130)) if index_type == "BTREE" else [123]
+        assert query_ids(dataset) == expected_ids
+
+        metrics = lr.compact_files(
+            dataset_path,
+            compaction_options=CompactionOptions(
+                target_rows_per_fragment=1000, num_threads=1
+            ),
+            num_workers=2,
+        )
+        assert metrics is not None
+        assert metrics.fragments_removed == 8
+        assert metrics.fragments_added == 2
+
+        dataset = lance.dataset(dataset_path)
+        assert [fragment.count_rows() for fragment in dataset.get_fragments()] == [
+            400,
+            400,
+        ]
+        assert dataset.to_table().sort_by("id") == table
+        assert query_ids(dataset) == expected_ids
+
     def test_basic_compaction(self, temp_dir: str) -> None:
         """
         Test basic compaction that merges two fragments into one.
@@ -95,7 +176,7 @@ class TestDistributedCompaction:
         assert dataset.count_rows() == 20, "Should have 20 total rows"
 
         # Configure compaction to merge fragments (target 100 rows per fragment)
-        compaction_options = _compaction_options(
+        compaction_options = CompactionOptions(
             target_rows_per_fragment=100,
             num_threads=1,
         )
@@ -119,6 +200,42 @@ class TestDistributedCompaction:
         assert len(fragments) == 1, "Should have 1 fragment after compaction"
         assert fragments[0].count_rows() == 20, "Fragment should have 20 rows"
         assert dataset.count_rows() == 20, "Should still have 20 total rows"
+
+    def test_compaction_options_are_passed_to_commit(
+        self, temp_dir: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dataset_path = Path(temp_dir) / "test_dataset_commit_options"
+
+        fragments = [
+            pd.DataFrame({"id": range(i * 10, (i + 1) * 10)}) for i in range(2)
+        ]
+        create_dataset_with_fragments(dataset_path, fragments)
+
+        compaction_options = CompactionOptions(
+            target_rows_per_fragment=100,
+            defer_index_remap=True,
+        )
+        commit_options: list[CompactionOptions | None] = []
+        real_commit = Compaction.commit
+
+        def record_commit(
+            dataset: lance.LanceDataset,
+            rewrites: list[Any],
+            options: CompactionOptions | None = None,
+        ) -> CompactionMetrics:
+            commit_options.append(options)
+            return real_commit(dataset, rewrites, options)
+
+        monkeypatch.setattr("lance_ray.compaction.Compaction.commit", record_commit)
+
+        metrics = lr.compact_files(
+            uri=str(dataset_path),
+            compaction_options=compaction_options,
+            num_workers=1,
+        )
+
+        assert metrics is not None
+        assert commit_options == [compaction_options]
 
     def test_compaction_without_options(self, temp_dir: str) -> None:
         """
@@ -182,7 +299,7 @@ class TestDistributedCompaction:
         assert dataset.count_rows() == 11, "Should have 11 rows after deletion"
 
         # Configure compaction to materialize deletions
-        compaction_options = _compaction_options(
+        compaction_options = CompactionOptions(
             materialize_deletions=True,
             materialize_deletions_threshold=0.5,  # 50% threshold
             num_threads=1,
@@ -230,7 +347,7 @@ class TestDistributedCompaction:
         assert dataset.count_rows() == 5000, "Should have 5000 total rows"
 
         # Configure compaction to merge small fragments
-        compaction_options = _compaction_options(
+        compaction_options = CompactionOptions(
             target_rows_per_fragment=20,
             num_threads=1,
         )
@@ -271,7 +388,7 @@ class TestDistributedCompaction:
         assert len(dataset.get_fragments()) == 1, "Should start with 1 fragment"
 
         # Configure compaction with target that matches current state
-        compaction_options = _compaction_options(
+        compaction_options = CompactionOptions(
             target_rows_per_fragment=100,
             num_threads=1,
         )
@@ -307,7 +424,7 @@ class TestDistributedCompaction:
         create_dataset_with_fragments(dataset_path, [fragment1, fragment2])
 
         # Configure compaction
-        compaction_options = _compaction_options(
+        compaction_options = CompactionOptions(
             target_rows_per_fragment=100,
             num_threads=1,
         )
@@ -346,7 +463,7 @@ class TestDistributedCompaction:
         create_dataset_with_fragments(dataset_path, [fragment1, fragment2])
 
         # Configure compaction
-        compaction_options = _compaction_options(
+        compaction_options = CompactionOptions(
             target_rows_per_fragment=100,
             num_threads=1,
         )
@@ -385,7 +502,7 @@ class TestDistributedCompaction:
         create_dataset_with_fragments(dataset_path, [fragment1, fragment2])
 
         # Configure compaction
-        compaction_options = _compaction_options(
+        compaction_options = CompactionOptions(
             target_rows_per_fragment=100,
             num_threads=1,
         )
@@ -430,7 +547,7 @@ class TestDistributedCompaction:
         )
 
         # Configure and execute compaction
-        compaction_options = _compaction_options(
+        compaction_options = CompactionOptions(
             target_rows_per_fragment=100,
             num_threads=1,
         )
@@ -503,7 +620,7 @@ class TestDistributedCompaction:
         assert len(dataset.get_fragments()) == 2, "Should start with 2 fragments"
         assert dataset.count_rows() == 20, "Should have 20 total rows"
 
-        compaction_options = _compaction_options(
+        compaction_options = CompactionOptions(
             target_rows_per_fragment=100,
             num_threads=1,
         )
@@ -578,13 +695,17 @@ class TestCompactDatabase:
     def test_compact_database_two_tables_both_compacted(self, temp_dir: str) -> None:
         """compact_database compacts all tables under the given database."""
         import lance_namespace as ln
+        from lance_namespace import CreateNamespaceRequest
 
         database = ["compact_db"]
         table_names = ["table_a", "table_b"]
-        compaction_options = _compaction_options(
+        compaction_options = CompactionOptions(
             target_rows_per_fragment=100,
             num_threads=1,
         )
+
+        namespace = ln.connect("dir", {"root": temp_dir})
+        namespace.create_namespace(CreateNamespaceRequest(id=database))
 
         for table_name in table_names:
             table_id = database + [table_name]
@@ -616,7 +737,6 @@ class TestCompactDatabase:
 
         from lance_namespace import DescribeTableRequest
 
-        namespace = ln.connect("dir", {"root": temp_dir})
         for table_name in table_names:
             table_id = database + [table_name]
             describe_response = namespace.describe_table(

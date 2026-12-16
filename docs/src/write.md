@@ -21,7 +21,7 @@ Write a Ray Dataset to Lance format.
 **Parameters:**
 
 - `ds`: Ray Dataset to write
-- `uri`: Path to the destination Lance dataset (either uri OR namespace+table_id required)
+- `uri`: Path to the destination Lance dataset (either uri OR namespace+table_id required). With `mode="create"` or `"overwrite"` both may be given: the URI is the requested table location and must match the location the namespace reports. `mode="append"` rejects the combination because the registered table owns its location
 - `namespace`: LanceNamespace instance for metadata catalog integration (requires table_id)
 - `table_id`: Table identifier as list of strings (requires namespace)
 - `schema`: Optional PyArrow schema

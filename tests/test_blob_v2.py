@@ -18,7 +18,7 @@ from __future__ import annotations
 import inspect
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
@@ -47,7 +47,138 @@ except Exception:  # pragma: no cover - guarded by importorskip
 
 import lance_ray.io as lr  # noqa: E402
 from lance_ray.datasink import LanceFragmentCommitter  # noqa: E402
+from lance_ray.datasource import _is_blob_field, _read_fragments  # noqa: E402
 from lance_ray.fragment import LanceFragmentWriter  # noqa: E402
+
+
+@pytest.mark.parametrize("declared_schema", [False, True])
+def test_add_columns_blob_payloads(tmp_path: Path, declared_schema: bool) -> None:
+    table, inline, external, external_base, external_path = _build_blob_v2_table(
+        tmp_path
+    )
+    empty = pa.table({"id": [4], "blob": blob_array([b""])}, schema=table.schema)
+    rows = pa.concat_tables([table, empty, table, empty])
+    path = tmp_path / "enrichment.lance"
+    source = lance.write_dataset(
+        rows,
+        path,
+        data_storage_version="2.2",
+        enable_stable_row_ids=True,
+        initial_bases=_initial_bases(external_base),
+        max_rows_per_file=4,
+    )
+    source.delete("id = 1 AND _rowaddr < 4")
+    before = source.to_table(
+        columns=["id", "blob"], with_row_id=True, with_row_address=True
+    )
+    fields: list[pa.Field[Any]] = [
+        pa.field("observed", pa.large_binary()),
+        pa.field("seen_id", pa.uint64()),
+    ]
+    schema = pa.schema(fields)
+
+    def enrich(batch: pa.RecordBatch) -> pa.RecordBatch:
+        if not 0 < batch.num_rows <= 2:
+            raise ValueError("Expected one or two rows per transform batch")
+        if not pa.types.is_large_binary(batch.column("blob").type):
+            raise TypeError("Expected large_binary Blob payloads")
+        return pa.RecordBatch.from_arrays(
+            [batch.column("blob"), batch.column("_rowid")], schema=schema
+        )
+
+    transform = (
+        lance.batch_udf(output_schema=schema)(enrich) if declared_schema else enrich
+    )
+    lr.add_columns(
+        str(path),
+        transform=transform,
+        read_columns=["blob", "_rowid", "_rowaddr"],
+        concurrency=2,
+        batch_size=2,
+    )
+    updated = lance.dataset(path)
+    assert updated.version == source.version + 1
+    assert updated.to_table(
+        columns=["id", "blob"], with_row_id=True, with_row_address=True
+    ).equals(before)
+    data = updated.to_table(columns=["observed", "seen_id"])
+    assert data["observed"].to_pylist() == [
+        external,
+        None,
+        b"",
+        inline,
+        external,
+        None,
+        b"",
+    ]
+    assert data["seen_id"].to_pylist() == before["_rowid"].to_pylist()
+    assert external_path.read_bytes() == external
+
+
+@pytest.mark.parametrize(
+    "columns", [None, ["*"], ["info.blob"], ["info.label"], ["_rowoffset", "info.blob"]]
+)
+def test_add_columns_nested_blob_projection(
+    tmp_path: Path, columns: list[str] | None
+) -> None:
+    import pandas as pd
+
+    info = pa.StructArray.from_arrays(
+        [blob_array([b"ab", b"", None]), pa.array(["abc", "", "abcde"])],
+        names=["blob", "label"],
+    )
+    path = str(tmp_path / "nested.lance")
+    lance.write_dataset(pa.table({"info": info}), path, data_storage_version="2.2")
+    scalar_only = columns == ["info.label"]
+
+    def lengths(batch: pa.RecordBatch) -> pd.DataFrame:
+        values = batch.column(batch.num_columns - 1)
+        if isinstance(values, pa.StructArray):
+            values = values.field("label" if scalar_only else "blob")
+        return pd.DataFrame(
+            {
+                "length": pd.array(
+                    [len(x) if x is not None else None for x in values.to_pylist()],
+                    dtype="Int64",
+                )
+            }
+        )
+
+    udf = lance.batch_udf(output_schema=pa.schema([("length", pa.int64())]))(lengths)
+    lr.add_columns(
+        path, transform=udf, read_columns=columns, concurrency=1, batch_size=2
+    )
+    assert lance.dataset(path).to_table(columns=["length"])["length"].to_pylist() == (
+        [3, 0, 5] if scalar_only else [2, 0, None]
+    )
+
+
+@pytest.mark.parametrize("invalid", ["row_count", "schema"])
+def test_add_columns_blob_invalid_output_preserves_snapshot(
+    tmp_path: Path, invalid: str
+) -> None:
+    path = str(tmp_path / "invalid.lance")
+    source = lance.write_dataset(
+        pa.table({"blob": blob_array([b"a", b"b", b"c"])}),
+        path,
+        data_storage_version="2.2",
+    )
+    schema = pa.schema([("total", pa.int64())])
+
+    def invalid_output(batch: pa.RecordBatch) -> pa.RecordBatch:
+        if batch.num_rows == 2:
+            return pa.record_batch({"total": [1, 2]})
+        if invalid == "row_count":
+            return pa.record_batch({"total": pa.array([], type=pa.int64())})
+        return pa.record_batch({"total": ["bad"] * batch.num_rows})
+
+    udf = lance.batch_udf(output_schema=schema)(invalid_output)
+    with pytest.raises(
+        RuntimeError, match="one row" if invalid == "row_count" else "schema"
+    ):
+        lr.add_columns(path, transform=udf, concurrency=1, batch_size=2)
+    assert lance.dataset(path).version == source.version
+    assert lance.dataset(path).schema == source.schema
 
 
 def _build_blob_v2_table(
@@ -189,6 +320,170 @@ def test_blob_v2_roundtrip_with_projection_and_filter(tmp_path: Path) -> None:
     )
     assert df_proj.columns.tolist() == ["blob"]
     assert df_proj["blob"].tolist() == [external_payload, None]
+
+
+@pytest.mark.parametrize("with_metadata", [False, True])
+@pytest.mark.parametrize(
+    "scanner_options",
+    [
+        {"with_row_id": True},
+        {"columns": ["_rowid", "blob", "id"]},
+        {"columns": {"_rowid": "0", "blob": "blob", "id": "id", "__rowid": "id"}},
+        {"columns": {"rid": "_rowid", "blob": "blob", "id": "id"}},
+    ],
+)
+def test_blob_v2_read_row_ids(
+    tmp_path: Path, scanner_options: dict[str, Any], with_metadata: bool
+) -> None:
+    payloads = [b"first", None, b"third", b"fourth"]
+    table = pa.table(
+        {"id": range(len(payloads)), "blob": blob_array(payloads)},
+        schema=pa.schema([pa.field("id", pa.int64()), blob_field("blob")]),
+    )
+    path = str(tmp_path / "stable.lance")
+    ds = lance.write_dataset(
+        table,
+        path,
+        data_storage_version="2.2",
+        enable_stable_row_ids=True,
+        max_rows_per_file=2,
+    )
+    expected = ds.to_table(with_row_address=with_metadata, **scanner_options)
+    expected_rows = expected.to_pylist()
+    for row in expected_rows:
+        row["blob"] = payloads[row["id"]]
+        if with_metadata:
+            row["_fragid"] = row["_rowaddr"] >> 32
+
+    rows = lr.read_lance(
+        path, scanner_options=scanner_options, with_metadata=with_metadata
+    ).take_all()
+    assert list(rows[0]) == list(expected_rows[0])
+    assert sorted(rows, key=lambda row: row["id"]) == expected_rows
+
+
+def test_blob_v2_read_aliased_blob_column(tmp_path: Path) -> None:
+    """An expression alias exposes blob bytes, not struct descriptors."""
+    payloads = [b"first", None, b"third"]
+    table = pa.table(
+        {"id": range(len(payloads)), "blob": blob_array(payloads)},
+        schema=pa.schema([pa.field("id", pa.int64()), blob_field("blob")]),
+    )
+    path = str(tmp_path / "aliased.lance")
+    ds = lance.write_dataset(
+        table,
+        path,
+        data_storage_version="2.2",
+        enable_stable_row_ids=True,
+        max_rows_per_file=2,
+    )
+    scanner_options = {"columns": {"payload": "blob", "id": "id"}}
+
+    rows = lr.read_lance(path, scanner_options=scanner_options).take_all()
+    assert sorted(rows, key=lambda row: row["id"]) == [
+        {"payload": payload, "id": i} for i, payload in enumerate(payloads)
+    ]
+
+    fragment_ids = [fragment.fragment_id for fragment in ds.get_fragments()]
+    for block in _read_fragments(fragment_ids, ds, scanner_options):
+        field = block.schema.field("payload")
+        assert field.type == pa.large_binary()
+        assert field.metadata is None
+
+
+@pytest.mark.parametrize("with_metadata", [False, True])
+def test_blob_v2_read_preserves_empty_and_null(
+    tmp_path: Path, with_metadata: bool
+) -> None:
+    """Empty blobs stay empty bytes and null blobs stay null."""
+    payloads = [b"", None, b"third", b""]
+    table = pa.table(
+        {"id": range(len(payloads)), "blob": blob_array(payloads)},
+        schema=pa.schema([pa.field("id", pa.int64()), blob_field("blob")]),
+    )
+    path = str(tmp_path / "empty.lance")
+    lance.write_dataset(
+        table,
+        path,
+        data_storage_version="2.2",
+        enable_stable_row_ids=True,
+        max_rows_per_file=2,
+    )
+
+    rows = lr.read_lance(path, with_metadata=with_metadata).take_all()
+    assert {row["id"]: row["blob"] for row in rows} == dict(enumerate(payloads))
+
+
+def test_read_fragments_preserves_named_extension_metadata(tmp_path: Path) -> None:
+    """Only the unnamed Blob v2 marker is normalized away."""
+
+    class NamedBinary(pa.ExtensionType):
+        def __init__(self) -> None:
+            super().__init__(pa.large_binary(), "lance_ray.test.named_binary")
+
+        def __arrow_ext_serialize__(self) -> bytes:
+            return b'{"crs":"EPSG:4326"}'
+
+        @classmethod
+        def __arrow_ext_deserialize__(
+            cls, storage_type: pa.DataType, serialized: bytes
+        ) -> NamedBinary:
+            return cls()
+
+    ext = NamedBinary()
+    # pyarrow-stubs types register_extension_type as PyExtensionType only.
+    pa.register_extension_type(cast(Any, ext))
+    try:
+        array = pa.ExtensionArray.from_storage(
+            ext, pa.array([b"a", b"b"], type=pa.large_binary())
+        )
+        ds = lance.write_dataset(
+            pa.table({"ext": array}), str(tmp_path / "extension.lance")
+        )
+    finally:
+        pa.unregister_extension_type("lance_ray.test.named_binary")
+
+    field = ds.schema.field("ext")
+    assert field.type == pa.large_binary()
+    assert field.metadata is not None
+    assert field.metadata[b"ARROW:extension:name"] == b"lance_ray.test.named_binary"
+
+    fragment_ids = [fragment.fragment_id for fragment in ds.get_fragments()]
+    blocks = list(_read_fragments(fragment_ids, ds, {}))
+    assert [block.schema.field("ext").metadata for block in blocks] == [field.metadata]
+
+
+def test_is_blob_field_classifies_v2_and_legacy(tmp_path: Path) -> None:
+    legacy_field = pa.field(
+        "blob", pa.large_binary(), metadata={"lance-encoding:blob": "true"}
+    )
+    assert _is_blob_field(blob_field("blob")) == "v2"
+    assert _is_blob_field(legacy_field) == "legacy"
+    assert _is_blob_field(pa.field("raw", pa.large_binary())) is None
+    assert _is_blob_field(pa.field("id", pa.int64())) is None
+
+    fields: list[pa.Field[Any]] = [legacy_field, pa.field("id", pa.int64())]
+    schema = pa.schema(fields)
+    table = pa.table(
+        [
+            pa.array([b"foo", b"", None], type=pa.large_binary()),
+            pa.array([0, 1, 2], pa.int64()),
+        ],
+        schema=schema,
+    )
+    ds = lance.write_dataset(
+        table, str(tmp_path / "legacy.lance"), schema=schema, data_storage_version="2.1"
+    )
+    fragment_ids = [fragment.fragment_id for fragment in ds.get_fragments()]
+    blocks = list(_read_fragments(fragment_ids, ds, {}))
+    assert [
+        value for block in blocks for value in block.column("blob").to_pylist()
+    ] == [
+        b"foo",
+        b"",
+        None,
+    ]
+    assert blocks[0].schema.field("blob").metadata == {b"lance-encoding:blob": b"true"}
 
 
 def test_blob_v2_take_blobs_ids_and_indices(tmp_path: Path) -> None:
