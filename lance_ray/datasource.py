@@ -26,9 +26,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # ``estimate_inmemory_data_size`` samples variable-width columns from up to this
-# many fragments, spread over the dataset, and this many leading rows of each.
+# many fragments, spread over the dataset. The byte target is approximate.
 _ESTIMATE_SAMPLE_FRAGMENTS = 8
 _ESTIMATE_SAMPLE_ROWS = 256
+_ESTIMATE_SAMPLE_BYTES = 1 << 20
 # A ``with_row_id`` scan keeps the uint64 ``_rowid`` column, and a
 # ``with_metadata`` read adds the uint64 ``_rowaddr`` and ``_fragid`` columns.
 _ROW_ID_BYTES = 8
@@ -286,7 +287,10 @@ class LanceDatasource(Datasource):
                     row_bytes += width
             fragments = self.fragments
             if variable:
-                row_bytes += self._sample_row_bytes(dataset, fragments, variable)
+                sampled = self._sample_row_bytes(dataset, fragments, variable)
+                if sampled is None:
+                    return None
+                row_bytes += sampled
             if self._scanner_options.get("with_row_id"):
                 row_bytes += _ROW_ID_BYTES
             if self._with_metadata:
@@ -307,23 +311,26 @@ class LanceDatasource(Datasource):
         dataset: lance.LanceDataset,
         fragments: list[lance.LanceFragment],
         columns: list[str],
-    ) -> float:
-        """Mean in-memory bytes per row of ``columns``.
-
-        Taken from leading rows of up to ``_ESTIMATE_SAMPLE_FRAGMENTS``
-        fragments spread over the dataset.
-        """
+    ) -> Optional[float]:
+        """Sample one nonempty batch per selected fragment on the driver."""
         stride = -(-len(fragments) // _ESTIMATE_SAMPLE_FRAGMENTS)
         sample_bytes = sample_rows = 0
         for fragment in fragments[::stride]:
-            sample = dataset.scanner(
+            scanner = dataset.scanner(
                 columns=columns,
                 fragments=[fragment],
                 limit=_ESTIMATE_SAMPLE_ROWS,
-            ).to_table()
-            sample_bytes += sample.nbytes
-            sample_rows += sample.num_rows
-        return sample_bytes / sample_rows if sample_rows else 0.0
+                batch_size_bytes=_ESTIMATE_SAMPLE_BYTES,
+                batch_readahead=1,
+            )
+            with scanner.to_reader() as reader:
+                for batch in reader:
+                    if batch.num_rows:
+                        sample_bytes += batch.nbytes
+                        sample_rows += batch.num_rows
+                        del batch
+                        break
+        return sample_bytes / sample_rows if sample_rows else None
 
     def estimate_inmemory_data_size(self) -> Optional[int]:
         if not self.fragments:

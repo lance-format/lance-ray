@@ -3,8 +3,8 @@
 import logging
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
-from unittest.mock import patch
+from typing import Any, Literal
+from unittest.mock import Mock, patch
 
 import lance
 import lance_ray as lr
@@ -111,6 +111,32 @@ class TestInMemoryEstimate:
 
         assert estimate == _actual_bytes(path)
 
+    def test_samples_one_byte_limited_batch_per_fragment(
+        self, wide_table_path: str
+    ) -> None:
+        sample = pa.record_batch({"name": ["x" * 100]})
+        calls: list[dict[str, Any]] = []
+
+        def batches() -> Iterator[pa.RecordBatch]:
+            yield sample
+            pytest.fail("sampling continued past the first batch")
+
+        def scanner(**kwargs: Any) -> Any:
+            calls.append(kwargs)
+            reader = pa.RecordBatchReader.from_batches(sample.schema, batches())
+            return Mock(to_reader=Mock(return_value=reader))
+
+        with patch.object(lance.LanceDataset, "scanner", side_effect=scanner):
+            estimate = _estimate(wide_table_path, columns=["id", "name"])
+
+        assert estimate == ROWS * (8 + sample.nbytes)
+        assert 1 <= len(calls) <= 8
+        for call in calls:
+            assert call["columns"] == ["name"]
+            assert call["limit"] == 256
+            assert call["batch_size_bytes"] > 0
+            assert call["batch_readahead"] == 1
+
     def test_fragment_ids_limit_the_rows_counted(self, wide_table_path: str) -> None:
         fragments = lance.dataset(wide_table_path).get_fragments()
         fragment_ids = [f.fragment_id for f in fragments][:3]
@@ -166,23 +192,26 @@ class TestFileSizeFallback:
 
         assert estimate == _file_sizes(wide_table_path)
 
-    def test_blob_column(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("version", ["2.1", "2.2"])
+    def test_blob_column(self, tmp_path: Path, version: Literal["2.1", "2.2"]) -> None:
         """A blob column is read back as bytes, which a sample would not show."""
-        fields: list[pa.Field[Any]] = [
-            pa.field("id", pa.int64()),
-            pa.field(
+        payloads = [b"a" * 1000, b"b" * 2000, b"c" * 3000]
+        field: pa.Field[Any]
+        values: pa.Array[Any]
+        if version == "2.1":
+            field = pa.field(
                 "blob",
                 pa.large_binary(),
                 metadata={"lance-encoding:blob": "true"},
-            ),
-        ]
-        schema = pa.schema(fields)
-        table = pa.table(
-            {"id": [1, 2, 3], "blob": [b"a" * 1000, b"b" * 2000, b"c" * 3000]},
-            schema=schema,
-        )
+            )
+            values = pa.array(payloads, type=pa.large_binary())
+        else:
+            field = lance.blob_field("blob")
+            values = lance.blob_array(payloads)
+        fields: list[pa.Field[Any]] = [pa.field("id", pa.int64()), field]
+        table = pa.table({"id": [1, 2, 3], "blob": values}, schema=pa.schema(fields))
         path = str(tmp_path / "blobs")
-        lance.write_dataset(table, path, data_storage_version="2.1")
+        lance.write_dataset(table, path, data_storage_version=version)
 
         assert _estimate(path, columns=["blob"]) == _file_sizes(path)
         assert _estimate(path) == _file_sizes(path)
