@@ -28,6 +28,7 @@ from .utils import (
     normalize_initial_bases,
     resolve_namespace_table,
     validate_uri_or_namespace,
+    with_resolved_uri,
 )
 
 if TYPE_CHECKING:
@@ -719,6 +720,8 @@ def add_columns(
         **namespace_kwargs,
     )
     fragment_ids = [f.metadata.id for f in lance_ds.get_fragments()]
+    if isinstance(read_version, str):
+        uri = with_resolved_uri(lance_ds).uri
     read_blob_payloads = callable(transform) and _projects_blob_v2(
         lance_ds, read_columns
     )
@@ -730,7 +733,7 @@ def add_columns(
             read_columns,
             batch_size,
             reader_schema,
-            read_version if read_version is not None else lance_ds.version,
+            lance_ds.version,
             storage_options,
             namespace_impl,
             namespace_properties,
@@ -824,7 +827,6 @@ def _commit_with_retry(
                             f"{sorted(original_fragments)} to {sorted(current_fragments)}. "
                             f"Cannot safely retry commit."
                         ) from exc
-                    read_version = current_ds.version
                 except ValueError:
                     raise
                 except Exception:
@@ -923,7 +925,7 @@ def add_columns_from(
 
     validate_uri_or_namespace(uri, namespace_impl, table_id)
 
-    ray_ds = read_lance(
+    source = LanceDatasource(
         uri,
         columns=read_columns,
         dataset_options=dataset_options or None,
@@ -931,8 +933,11 @@ def add_columns_from(
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
-        ray_remote_args=ray_remote_args,
         with_metadata=True,
+    )
+    planned = source.lance_dataset
+    ray_ds = cast(
+        Dataset, read_datasource(source, ray_remote_args=ray_remote_args or {})
     )
 
     _metadata_cols = {"_rowaddr", "_fragid", "_rowid"}
@@ -988,16 +993,15 @@ def add_columns_from(
     # which is narrower than the union Ray's signature declares.
     ray_ds = ray_ds.map_batches(_wrap_transform, batch_format="pyarrow")  # type: ignore[arg-type]
 
-    merge_columns_from(
-        uri,
+    _merge_columns_from(
+        planned,
         ray_ds,
-        read_version=read_version,
         ray_remote_args=ray_remote_args,
-        storage_options=storage_options,
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
         batch_size=batch_size,
+        require_full_coverage=True,
     )
 
 
@@ -1071,6 +1075,36 @@ def merge_columns_from(
         namespace_impl, namespace_properties, table_id
     )
 
+    lance_ds = LanceDataset(
+        uri=uri,
+        storage_options=storage_options,
+        version=read_version,
+        **namespace_kwargs,
+    )
+    _merge_columns_from(
+        with_resolved_uri(lance_ds) if isinstance(read_version, str) else lance_ds,
+        ds,
+        ray_remote_args,
+        namespace_impl,
+        namespace_properties,
+        table_id,
+        batch_size,
+        require_full_coverage,
+    )
+
+
+def _merge_columns_from(
+    lance_ds: LanceDataset,
+    ds: Dataset,
+    ray_remote_args: Optional[dict[str, Any]],
+    namespace_impl: Optional[str],
+    namespace_properties: Optional[dict[str, str]],
+    table_id: Optional[list[str]],
+    batch_size: int,
+    require_full_coverage: bool,
+) -> None:
+    uri = lance_ds.uri
+    storage_options = lance_ds.initial_storage_options or {}
     ray_schema = ds.schema()
     if "_rowaddr" not in ray_schema.names:
         raise ValueError(
@@ -1087,12 +1121,6 @@ def merge_columns_from(
 
     pa_schema = ray_schema.base_schema
 
-    lance_ds = LanceDataset(
-        uri=uri,
-        storage_options=storage_options,
-        version=read_version,
-        **namespace_kwargs,
-    )
     resolved_read_version = lance_ds.version
 
     original_columns = set(lance_ds.schema.names)
@@ -1290,7 +1318,9 @@ def merge_columns_from(
         op=op,
         read_version=resolved_read_version,
         storage_options=storage_options,
-        namespace_kwargs=namespace_kwargs,
+        namespace_kwargs=get_namespace_kwargs(
+            namespace_impl, namespace_properties, table_id
+        ),
         original_fragments=fragments_in_lance,
     )
 
