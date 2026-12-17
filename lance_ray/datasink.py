@@ -29,9 +29,11 @@ from .fragment import (
 )
 from .utils import (
     APPEND_URI_NAMESPACE_CONFLICT,
+    fragment_target,
     get_namespace_kwargs,
     get_or_create_namespace,
     managed_table_has_version,
+    managed_transaction_id,
     materialize_initial_bases,
     normalize_initial_bases,
     normalize_table_location,
@@ -46,7 +48,7 @@ if TYPE_CHECKING:
     import pandas as pd
 
 #: Staged managed fragments also carry their original read version.
-WriteReceipt = tuple[bytes, bytes] | tuple[bytes, bytes, int]
+WriteReceipt = tuple[bytes, bytes] | tuple[bytes, bytes, int, Optional[str]]
 WriteReturn = Sequence[WriteReceipt]
 
 
@@ -235,6 +237,7 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
         self._managed_versioning = False
         self._stage_existing = False
         self._overwrite_schema: Optional[LanceSchema] = None
+        self._planned_transaction: Optional[str] = None
         if namespace is not None and table_id is not None:
             self.table_id = table_id
 
@@ -318,6 +321,8 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
         if self.mode == "append" or self._stage_existing:
             ds = self._open_dataset()
             self.read_version = ds.version
+            if self._managed_versioning:
+                self._planned_transaction = managed_transaction_id(ds)
             if self._stage_existing:
                 self._overwrite_schema = ds.lance_schema
             if self.mode == "append" and self.schema is None:
@@ -347,9 +352,7 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
             "Cannot publish fragments with different schemas or write modes"
         )
 
-    def _schema_for_append_fragments(
-        self, schema: pa.Schema, versions: set[int]
-    ) -> "LanceSchema":
+    def _schema_for_append_fragments(self, schema: pa.Schema) -> "LanceSchema":
         # Default staged writers use append IDs. They can replace the data
         # only when the entire original schema is still in effect.
         planned = self._overwrite_schema
@@ -360,14 +363,6 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
                 "Restage with LanceFragmentWriter(mode='overwrite') "
                 "to replace the managed table schema."
             )
-        for version in versions:
-            if version != self.read_version and not _same_lance_schema(
-                self._open_dataset(version).lance_schema, planned
-            ):
-                raise ValueError(
-                    "Staged fragments have different Lance field identities "
-                    "from the planned managed overwrite."
-                )
         return planned
 
     def on_write_complete(
@@ -405,7 +400,7 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
         fragments: list[FragmentMetadata] = []
         schema: Optional[FragmentSchema] = None
         schema_bytes: Optional[bytes] = None
-        staged_versions: set[int] = set()
+        staged: set[tuple[int, Optional[str]]] = set()
         read_version = self.read_version
         for batch in write_results:
             for receipt in batch:
@@ -416,14 +411,33 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
                     candidate = pickle.loads(schema_bytes)
                     self._check_fragment_schema(schema, candidate)
                     schema = candidate
-                if len(receipt) == 3:
-                    staged_versions.add(receipt[2])
-        if staged_versions:
-            # Native conflict checks must cover the oldest staged version.
-            oldest = min(staged_versions)
-            read_version = oldest if read_version is None else min(read_version, oldest)
+                if len(receipt) == 4 and receipt[2]:
+                    staged.add((receipt[2], receipt[3]))
         if schema is None:
             return
+        if self.read_version is not None and self._planned_transaction is not None:
+            staged.add((self.read_version, self._planned_transaction))
+        for version, transaction_id in staged:
+            # Check each staged snapshot once, including a reused version
+            # number after a table has been dropped and recreated.
+            source = self._open_dataset(version)
+            if managed_transaction_id(source) != transaction_id:
+                raise ValueError(
+                    "Fragments were staged against a different managed snapshot"
+                )
+            if (
+                self._overwrite_schema is not None
+                and isinstance(schema, pa.Schema)
+                and not _same_lance_schema(source.lance_schema, self._overwrite_schema)
+            ):
+                raise ValueError(
+                    "Staged fragments have different Lance field identities "
+                    "from the planned managed overwrite."
+                )
+            # Native conflict checks must cover the oldest staged version.
+            read_version = (
+                version if read_version is None else min(read_version, version)
+            )
         commit_kwargs: dict[str, Any] = {}
         if self._managed_versioning and self.read_version is None:
             # An overwrite based on version zero must never rebase over a
@@ -433,7 +447,7 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
         op: Optional[lance.LanceOperation.BaseOperation] = None
         if self.mode in {"create", "overwrite"}:
             if self._managed_versioning and isinstance(schema, pa.Schema):
-                schema = self._schema_for_append_fragments(schema, staged_versions)
+                schema = self._schema_for_append_fragments(schema)
             op = lance.LanceOperation.Overwrite(
                 schema,
                 fragments,
@@ -671,8 +685,10 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
     This is used with `LanceFragmentWriter` to write large-than-memory data to
     lance file.
 
-    A managed table requires fragments staged with the same namespace and
-    table ID. Restage legacy two-column receipts before publishing to it.
+    A managed table requires fragments staged with the same namespace,
+    table ID, storage endpoints and initial bases. Published versions must
+    have a readable transaction ID. Restage legacy two-column receipts before
+    publishing to a managed table.
     """
 
     @property
@@ -689,6 +705,7 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
     ) -> WriteReturn:
         """Passthrough the fragments to commit phase"""
         receipts: list[WriteReceipt] = []
+        target: Optional[bytes] = None
         for block in blocks:
             # If block is empty, skip to get "fragment" and "schema" filed
             if len(block) == 0:
@@ -701,24 +718,33 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
                 columns.append("_lance_managed_snapshot")
             for row in block.select(columns).to_pylist():
                 snapshot = row.get("_lance_managed_snapshot")
-                if not self._managed_versioning and (
-                    snapshot is None or snapshot["version"] == 0
-                ):
-                    receipts.append((row["fragment"], row["schema"]))
-                    continue
                 if snapshot is None:
+                    if not self._managed_versioning:
+                        receipts.append((row["fragment"], row["schema"]))
+                        continue
                     raise ValueError(
                         "Missing managed table snapshot. Restage the fragments "
                         "using LanceFragmentWriter with the same namespace and table ID."
                     )
-                if (
-                    not self._managed_versioning
-                    or self.table_id != snapshot["table_id"]
-                    or normalize_table_location(self.dataset_uri) != snapshot["uri"]
+                if target is None:
+                    target = fragment_target(
+                        self.dataset_uri,
+                        self.table_id,
+                        self._namespace_impl,
+                        self._namespace_properties,
+                        self.storage_options,
+                        self.base_store_params,
+                        self.initial_bases,
+                    )
+                if target != snapshot.get("target") or (
+                    snapshot["managed"] and not self._managed_versioning
                 ):
                     raise ValueError(
                         "Fragments were staged for a different managed table"
                     )
+                if not self._managed_versioning:
+                    receipts.append((row["fragment"], row["schema"]))
+                    continue
                 if snapshot["version"] == 0 and self.read_version is not None:
                     raise ValueError(
                         "Fragments were staged before the managed table's first version"
@@ -728,5 +754,12 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
                         "Fragments were staged after the managed table's first version. "
                         "Recreate the committer for the published table."
                     )
-                receipts.append((row["fragment"], row["schema"], snapshot["version"]))
+                receipts.append(
+                    (
+                        row["fragment"],
+                        row["schema"],
+                        snapshot["version"],
+                        snapshot["transaction"],
+                    )
+                )
         return receipts

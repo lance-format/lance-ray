@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 import sys
 from collections.abc import Iterable, Sequence
@@ -6,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Optional, TypeVar
 from urllib.parse import unquote, urlparse
 
 if TYPE_CHECKING:
+    from lance import LanceDataset
     from lance_namespace import DescribeTableResponse, LanceNamespace
 
 T = TypeVar("T")
@@ -46,6 +49,59 @@ def normalize_table_location(location: str) -> str:
         return location.rstrip("/")
     path = unquote(parsed.path) if parsed.scheme else location
     return os.path.normpath(path)
+
+
+def fragment_target(
+    uri: str,
+    table_id: Optional[list[str]],
+    namespace_impl: Optional[str],
+    namespace_properties: Optional[dict[str, str]],
+    storage_options: Optional[dict[str, Any]],
+    base_store_params: Optional[dict[str, dict[str, Any]]],
+    initial_bases: Optional[list[dict[str, Any]]],
+) -> bytes:
+    """Bind relative file paths to the same stores without shipping credentials."""
+
+    def endpoints(options: Optional[dict[str, Any]]) -> dict[str, str]:
+        return {
+            key.lower(): str(value).rstrip("/")
+            for key, value in (options or {}).items()
+            if key.lower().endswith(("endpoint", "endpoint_url", "account_name"))
+        }
+
+    # A namespace can vend credentials for an independent URI.
+    if table_id is None:
+        namespace_impl = namespace_properties = None
+    props = namespace_properties or {}
+    bases = sorted(
+        (b["id"], normalize_table_location(b["path"]), b["is_dataset_root"], b["name"])
+        for b in initial_bases or []
+    )
+    stores = {
+        normalize_table_location(path): resolved
+        for path, params in (base_store_params or {}).items()
+        if (resolved := endpoints(params))
+    }
+    target = (
+        normalize_table_location(uri),
+        table_id,
+        namespace_impl,
+        props.get("uri", "").rstrip("/"),
+        normalize_table_location(props["root"]) if props.get("root") else None,
+        endpoints(props),
+        endpoints(storage_options),
+        stores,
+        bases,
+    )
+    return hashlib.sha256(json.dumps(target, sort_keys=True).encode()).digest()
+
+
+def managed_transaction_id(dataset: "LanceDataset") -> str:
+    """A recreated table can reuse both the location and version number."""
+    transaction = dataset.read_transaction(dataset.version)
+    if transaction is None or not transaction.uuid:
+        raise ValueError("Cannot verify the managed snapshot's transaction")
+    return transaction.uuid
 
 
 def normalize_initial_bases(

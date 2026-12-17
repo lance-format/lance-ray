@@ -40,9 +40,11 @@ __all__ = [
 
 from .pandas import pd_to_arrow
 from .utils import (
+    fragment_target,
     get_or_create_namespace,
     get_write_fragments_kwargs,
     managed_table_has_version,
+    managed_transaction_id,
     materialize_initial_bases,
     normalize_initial_bases,
     normalize_table_location,
@@ -176,7 +178,7 @@ def write_fragment(
         # A URI destination lets PyLance discover the physical latest manifest.
         # Use the planned catalog schema, field IDs and bases for managed writes.
         destination: str | LanceDataset = uri
-        if managed_read_version is not None:
+        if managed_read_version:
             destination = LanceDataset(
                 uri,
                 version=managed_read_version,
@@ -226,6 +228,11 @@ def write_fragment(
             and transaction.read_version != managed_read_version
         ):
             raise ValueError("Fragment transaction used a different managed version")
+        if (
+            initial_bases
+            and normalize_initial_bases(operation.initial_bases) != initial_bases
+        ):
+            raise ValueError("Fragment transaction used different initial bases")
         return list(operation.fragments), operation.new_schema
 
     def write_once() -> tuple[list["FragmentMetadata"], Optional[FragmentSchema], int]:
@@ -431,8 +438,9 @@ class LanceFragmentWriter:
         - namespace.create_empty_table(CreateEmptyTableRequest(id=table_id)) to create new table
 
         Use the returned location as the URI. For a managed table, also pass the
-        same namespace configuration and table ID to this writer and the
-        committer so the fragments can be tied to the table's catalog version.
+        same namespace configuration, table ID, storage endpoints and initial
+        bases to this writer and the committer. A published version is
+        identified by its version number and transaction ID.
     mode : {"create", "append", "overwrite"}, default "append"
         Use ``overwrite`` on both writer and committer to replace the schema.
         A managed table without a published version is staged as a create.
@@ -565,6 +573,8 @@ class LanceFragmentWriter:
         self.table_id = table_id
         self.retry_params = retry_params
         self._managed_read_version: Optional[int] = None
+        self._transaction_id: Optional[str] = None
+        self._target_kind: Literal["uri", "namespace", "managed"] = "namespace"
         if namespace_impl is not None and table_id is not None:
             from lance import LanceDataset
             from lance_namespace import DescribeTableRequest, TableNotFoundError
@@ -576,9 +586,10 @@ class LanceFragmentWriter:
                         DescribeTableRequest(id=table_id, check_declared=True)
                     )
                 except TableNotFoundError:
-                    # A committer may declare this location later. No published
-                    # schema was available when the fragments were staged.
+                    # A committer may declare this location after the writer
+                    # is constructed. Stage a native first-version schema.
                     self._managed_read_version = 0
+                    self.mode = "create"
                     return
                 if getattr(table, "managed_versioning", None) is True:
                     self._managed_read_version = 0
@@ -587,7 +598,9 @@ class LanceFragmentWriter:
                     ) != normalize_table_location(table.location):
                         # The namespace can vend credentials for another URI.
                         # Its table is not the destination of these fragments.
+                        self._target_kind = "uri"
                         return
+                    self._target_kind = "managed"
                     self.storage_options = {
                         **(storage_options or {}),
                         **(table.storage_options or {}),
@@ -595,14 +608,16 @@ class LanceFragmentWriter:
                     if not managed_table_has_version(namespace, table_id, table):
                         self.mode = "create"
                         return
-                    self._managed_read_version = LanceDataset(
+                    dataset = LanceDataset(
                         uri,
                         storage_options=self.storage_options,
                         base_store_params=base_store_params,
                         namespace_client=namespace,
                         table_id=table_id,
                         namespace_client_managed_versioning=True,
-                    ).version
+                    )
+                    self._managed_read_version = dataset.version
+                    self._transaction_id = managed_transaction_id(dataset)
 
     def __call__(
         self, batch: Union[pa.Table, "pd.DataFrame", dict[str, Any]]
@@ -657,7 +672,9 @@ class LanceFragmentWriter:
             namespace_impl=self.namespace_impl,
             namespace_properties=self.namespace_properties,
             table_id=self.table_id,
-            managed_read_version=self._managed_read_version or None,
+            managed_read_version=None
+            if self._target_kind == "uri"
+            else self._managed_read_version,
             retry_params=self.retry_params,
         )
         result = pa.Table.from_pydict(
@@ -668,15 +685,25 @@ class LanceFragmentWriter:
         )
         if self._managed_read_version is not None:
             snapshot = {
-                "uri": normalize_table_location(self.uri),
-                "table_id": self.table_id,
+                "target": fragment_target(
+                    self.uri,
+                    None if self._target_kind == "uri" else self.table_id,
+                    self.namespace_impl,
+                    self.namespace_properties,
+                    self.storage_options,
+                    self.base_store_params,
+                    self.initial_bases,
+                ),
                 "version": self._managed_read_version,
+                "managed": self._target_kind == "managed",
+                "transaction": self._transaction_id,
             }
             snapshot_type = pa.struct(
                 [
-                    ("uri", pa.string()),
-                    ("table_id", pa.list_(pa.string())),
+                    ("target", pa.binary(32)),
                     ("version", pa.uint64()),
+                    ("managed", pa.bool_()),
+                    ("transaction", pa.string()),
                 ]
             )
             result = result.append_column(

@@ -223,6 +223,123 @@ def test_managed_commit_rejects_incompatible_write_modes(
     assert lance.dataset(**nsargs).version == 1
 
 
+@pytest.mark.parametrize(
+    ("managed", "stage_first"), [(False, False), (True, False), (True, True)]
+)
+def test_writer_before_declaration(
+    tmp_path: Path, managed_table: ManagedTable, managed: bool, stage_first: bool
+) -> None:
+    args, nsargs = managed_table
+    if not managed:
+        args["namespace_properties"] = {"root": str(tmp_path)}
+        nsargs["namespace_client"] = ln.connect("dir", args["namespace_properties"])
+    uri = (tmp_path / "events.lance").as_uri()
+    writer = lr.LanceFragmentWriter(uri, **args)
+    data = pa.table({"a": [1], "b": [2]})
+    if stage_first:
+        receipt = writer(data)
+        nsargs["namespace_client"].declare_table(
+            ln.DeclareTableRequest(id=args["table_id"], location=uri)
+        )
+        sink = lr.LanceFragmentCommitter(uri, mode="overwrite", **args)
+    else:
+        sink = lr.LanceFragmentCommitter(uri, mode="create", **args)
+        receipt = writer(data)
+    sink.on_write_start()
+    sink.on_write_complete([sink.write([receipt], None)])
+    assert lance.dataset(**nsargs).to_table().equals(data)
+
+
+@pytest.mark.parametrize("same_base", [True, False])
+def test_managed_create_binds_initial_bases(
+    tmp_path: Path, managed_table: ManagedTable, same_base: bool
+) -> None:
+    args, nsargs = managed_table
+    first = lance.DatasetBasePath((tmp_path / "first").as_uri(), name="archive", id=1)
+    other = lance.DatasetBasePath((tmp_path / "other").as_uri(), name="archive", id=1)
+    sink = lr.LanceFragmentCommitter(
+        mode="create", initial_bases=[first if same_base else other], **args
+    )
+    sink.on_write_start()
+    writer = lr.LanceFragmentWriter(
+        sink.dataset_uri, initial_bases=[first], target_bases=["archive"], **args
+    )
+    data = pa.table({"a": [1]})
+    receipt = writer(data)
+    if same_base:
+        sink.on_write_complete([sink.write([receipt], None)])
+        assert lance.dataset(**nsargs).to_table().equals(data)
+    else:
+        with pytest.raises(ValueError, match="different managed table"):
+            sink.write([receipt], None)
+        with pytest.raises(ValueError, match="was not found"):
+            lance.dataset(sink.dataset_uri)
+
+
+def test_managed_first_receipt_requires_managed_committer(
+    tmp_path: Path, managed_table: ManagedTable
+) -> None:
+    args, _ = managed_table
+    sink = lr.LanceFragmentCommitter(mode="create", **args)
+    staged = lr.LanceFragmentWriter(sink.dataset_uri, **args)(pa.table({"a": [1]}))
+    for uri in (sink.dataset_uri, (tmp_path / "other.lance").as_uri()):
+        uri_sink = lr.LanceFragmentCommitter(uri, mode="create")
+        uri_sink.on_write_start()
+        with pytest.raises(ValueError, match="different managed table"):
+            uri_sink.write([staged], None)
+
+
+def test_managed_stage_checks_storage_endpoint(managed_table: ManagedTable) -> None:
+    args, nsargs = managed_table
+    data = pa.table({"a": [1]})
+    ds = lance.write_dataset(data, **nsargs)
+    sink = lr.LanceFragmentCommitter(
+        mode="append", storage_options={"aws_endpoint": "https://one.invalid"}, **args
+    )
+    sink.on_write_start()
+    writer = lr.LanceFragmentWriter(
+        ds.uri, storage_options={"aws_endpoint": "https://two.invalid"}, **args
+    )
+    with pytest.raises(ValueError, match="different managed table"):
+        sink.write([writer(data)], None)
+    assert lance.dataset(**nsargs).version == 1
+
+
+def test_staged_append_rejects_recreated_table(managed_table: ManagedTable) -> None:
+    args, nsargs = managed_table
+    data = pa.table({"a": [1], "b": [2]})
+    ds = lance.write_dataset(data, **nsargs)
+    receipt = lr.LanceFragmentWriter(ds.uri, **args)(data)
+    nsargs["namespace_client"].drop_table(ln.DropTableRequest(id=args["table_id"]))
+    replacement = data.select(["b", "a"])
+    new = lance.write_dataset(replacement, **nsargs)
+    assert new.uri == ds.uri and new.version == ds.version
+    sink = lr.LanceFragmentCommitter(mode="append", **args)
+    sink.on_write_start()
+    results = sink.write([receipt], None)
+    with pytest.raises(ValueError, match="different managed snapshot"):
+        sink.on_write_complete([results])
+    reader = lance.dataset(**nsargs)
+    assert reader.version == 1
+    assert reader.to_table().equals(replacement)
+
+
+def test_managed_batch_rejects_recreation_before_commit(
+    managed_table: ManagedTable,
+) -> None:
+    args, nsargs = managed_table
+    data = pa.table({"a": [1]})
+    lance.write_dataset(data, **nsargs)
+    sink = LanceDatasink(mode="append", **args)
+    sink.on_write_start()
+    results = sink.write([data], None)
+    nsargs["namespace_client"].drop_table(ln.DropTableRequest(id=args["table_id"]))
+    lance.write_dataset(data, **nsargs)
+    with pytest.raises(ValueError, match="different managed snapshot"):
+        sink.on_write_complete([results])
+    assert lance.dataset(**nsargs).to_table().equals(data)
+
+
 @pytest.mark.parametrize("replace_fields", [False, True])
 def test_staged_managed_overwrite_checks_field_identity(
     tmp_path: Path, replace_fields: bool
