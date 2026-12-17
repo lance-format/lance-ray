@@ -93,14 +93,11 @@ def fragment_target(
         namespace_impl = namespace_properties = None
     props = dict(namespace_properties or {})
     root = props.pop("root", None)
-    bases = sorted(
-        (b["id"], normalize_table_location(b["path"]), b["is_dataset_root"], b["name"])
-        for b in initial_bases or []
-    )
+    # Lance looks up the exact registered path. Even an empty binding
+    # overrides the shared and base_<id> storage options.
+    bases = sorted(initial_bases or [], key=lambda base: base["id"])
     stores = {
-        path: resolved
-        for path, params in (base_store_params or {}).items()
-        if (resolved := routing(params))
+        path: routing(params) for path, params in (base_store_params or {}).items()
     }
     target = (
         normalize_table_location(uri),
@@ -124,56 +121,52 @@ def managed_transaction_id(dataset: "LanceDataset") -> str:
     return transaction.uuid
 
 
-def normalize_initial_bases(
-    initial_bases: Optional[list[Any]],
-) -> Optional[list[dict[str, Any]]]:
-    """Convert Lance DatasetBasePath objects into Ray-serializable specs.
+def base_spec(base: Any) -> dict[str, Any]:
+    """Preserve the exact base binding returned by a native transaction."""
+    if isinstance(base, dict):
+        return {
+            "path": base["path"],
+            "name": base.get("name"),
+            "is_dataset_root": base.get("is_dataset_root", False),
+            "id": base.get("id") or 0,
+        }
+    return {
+        "path": base.path,
+        "name": base.name,
+        "is_dataset_root": base.is_dataset_root,
+        "id": base.id,
+    }
 
-    If a base path does not specify an ``id`` (or uses the pylance
-    default of 0), a unique id is auto-assigned starting from 1
-    (id 0 is reserved for the dataset root).  This mirrors the
-    auto-assignment that pylance's Rust layer performs inside
-    ``write_dataset`` / ``write_fragments(return_transaction=True)``,
-    which lance-ray bypasses by splitting write and commit into
-    separate steps.
+
+def normalize_initial_bases(
+    initial_bases: Optional[list[Any]], *, namespace: bool = False
+) -> Optional[list[dict[str, Any]]]:
+    """Allocate serializable bindings before staging and committing separately.
+
+    Lance assigns positive IDs to registered bases, including dataset roots.
+    Zero selects primary storage. Keep the legacy ID-zero root for URI writes.
     """
     if not initial_bases:
         return None
 
-    specs: list[dict[str, Any]] = []
-    next_auto_id = 1
-    for base in initial_bases:
-        raw_id = base.get("id", 0) if isinstance(base, dict) else base.id
-        is_root = (
-            base.get("is_dataset_root", False)
-            if isinstance(base, dict)
-            else base.is_dataset_root
-        )
-        if is_root:
-            assigned_id = 0
-        elif raw_id not in (0, None):
-            assigned_id = raw_id
-        else:
-            assigned_id = next_auto_id
-            next_auto_id += 1
-        specs.append(
-            {
-                "path": base["path"] if isinstance(base, dict) else base.path,
-                "name": base.get("name") if isinstance(base, dict) else base.name,
-                "is_dataset_root": is_root,
-                "id": assigned_id,
-            }
-        )
-
+    specs = [base_spec(base) for base in initial_bases]
+    reserved = {spec["id"] for spec in specs} if namespace else set()
     seen_ids: set[int] = set()
+    next_id = 1
     for spec in specs:
+        if spec["is_dataset_root"] and not namespace:
+            spec["id"] = 0
+        elif not spec["id"]:
+            while next_id in reserved:
+                next_id += 1
+            spec["id"] = next_id
+            next_id += 1
         if spec["id"] in seen_ids:
             raise ValueError(
                 f"Duplicate base path ID {spec['id']} detected. "
                 "Base path IDs must be unique."
             )
         seen_ids.add(spec["id"])
-
     return specs
 
 

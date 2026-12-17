@@ -40,6 +40,7 @@ __all__ = [
 
 from .pandas import pd_to_arrow
 from .utils import (
+    base_spec,
     fragment_target,
     get_or_create_namespace,
     get_write_fragments_kwargs,
@@ -230,7 +231,8 @@ def write_fragment(
             raise ValueError("Fragment transaction used a different managed version")
         if (
             initial_bases
-            and normalize_initial_bases(operation.initial_bases) != initial_bases
+            and [base_spec(base) for base in operation.initial_bases or []]
+            != initial_bases
         ):
             raise ValueError("Fragment transaction used different initial bases")
         return list(operation.fragments), operation.new_schema
@@ -565,7 +567,9 @@ class LanceFragmentWriter:
         self.enable_stable_row_ids = enable_stable_row_ids
         self.storage_options = storage_options
         self.base_store_params = base_store_params
-        self.initial_bases = normalize_initial_bases(initial_bases)
+        self.initial_bases = normalize_initial_bases(
+            initial_bases, namespace=namespace_impl is not None and table_id is not None
+        )
         self.target_bases = target_bases
         self.target_all_bases = target_all_bases
         self.external_blob_mode = external_blob_mode

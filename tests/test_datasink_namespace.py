@@ -276,6 +276,98 @@ def test_managed_create_binds_initial_bases(
             lance.dataset(sink.dataset_uri)
 
 
+@pytest.mark.parametrize("staged", [False, True], ids=["batch", "staged"])
+@pytest.mark.parametrize(("base_id", "expected"), [(0, 2), (7, 7)])
+def test_managed_create_targets_dataset_root(
+    tmp_path: Path,
+    managed_table: ManagedTable,
+    staged: bool,
+    base_id: int,
+    expected: int,
+) -> None:
+    args, nsargs = managed_table
+    data = pa.table({"a": [1]})
+    bases = [
+        lance.DatasetBasePath(
+            (tmp_path / "archive").as_uri(),
+            name="archive",
+            is_dataset_root=True,
+            id=base_id,
+        ),
+        lance.DatasetBasePath((tmp_path / "extra").as_uri(), name="extra", id=1),
+    ]
+    args["initial_bases"] = bases
+    if staged:
+        sink = lr.LanceFragmentCommitter(mode="create", **args)
+        sink.on_write_start()
+        writer = lr.LanceFragmentWriter(
+            sink.dataset_uri, target_bases=["archive"], **args
+        )
+        sink.on_write_complete([sink.write([writer(data)], None)])
+    else:
+        lr.write_lance(
+            ray.data.from_arrow(data),
+            mode="create",
+            schema=data.schema,
+            target_bases=["archive"],
+            **args,
+        )
+    reader = lance.dataset(**nsargs)
+    assert reader.to_table().equals(data)
+    assert reader.get_fragments()[0].metadata.files[0].base_id == expected
+
+
+@pytest.mark.parametrize(
+    ("suffix", "writer_options", "commit_options"),
+    [
+        ("", {}, None),
+        ("", {"aws_session_token": "old"}, None),
+        (
+            "/",
+            {"aws_endpoint": "https://exact.invalid"},
+            {"aws_endpoint": "https://exact.invalid"},
+        ),
+        ("", {"aws_session_token": "old"}, {"aws_session_token": "new"}),
+    ],
+    ids=["empty", "credentials", "exact-uri", "rotated"],
+)
+def test_managed_create_checks_base_store_binding(
+    tmp_path: Path,
+    managed_table: ManagedTable,
+    suffix: str,
+    writer_options: dict[str, str],
+    commit_options: Optional[dict[str, str]],
+) -> None:
+    args, nsargs = managed_table
+    uri = (tmp_path / "archive").as_uri()
+    binding = uri + suffix
+    args["storage_options"] = {"base_1.aws_endpoint": "https://fallback.invalid"}
+    sink = lr.LanceFragmentCommitter(
+        mode="create",
+        initial_bases=[lance.DatasetBasePath(uri, name="archive")],
+        base_store_params={binding: commit_options}
+        if commit_options is not None
+        else None,
+        **args,
+    )
+    sink.on_write_start()
+    writer = lr.LanceFragmentWriter(
+        sink.dataset_uri,
+        initial_bases=[lance.DatasetBasePath(binding, name="archive")],
+        target_bases=["archive"],
+        base_store_params={binding: writer_options},
+        **args,
+    )
+    data = pa.table({"a": [1]})
+    receipt = writer(data)
+    if suffix or commit_options is None:
+        with pytest.raises(ValueError, match="different managed table"):
+            sink.write([receipt], None)
+    else:
+        sink.on_write_complete([sink.write([receipt], None)])
+        assert lance.dataset(**nsargs).to_table().equals(data)
+
+
 def test_managed_first_receipt_requires_managed_committer(
     tmp_path: Path, managed_table: ManagedTable
 ) -> None:

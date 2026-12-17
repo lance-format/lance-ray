@@ -220,6 +220,9 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
 
         if initial_bases and mode != "create":
             raise ValueError("'initial_bases' can only be used with mode='create'")
+        self.initial_bases = normalize_initial_bases(
+            initial_bases, namespace=namespace_impl is not None and table_id is not None
+        )
 
         merged_storage_options = dict()
         if storage_options:
@@ -277,7 +280,6 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
         self.read_version: Optional[int] = None
         self.storage_options = merged_storage_options
         self.base_store_params = base_store_params
-        self.initial_bases = normalize_initial_bases(initial_bases)
         self.target_bases = target_bases
 
     @property
