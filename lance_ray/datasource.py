@@ -266,7 +266,8 @@ class LanceDatasource(Datasource):
         columns = self._scanner_options.get("columns")
         try:
             dataset = self.lance_dataset
-            schema = dataset.schema
+            # Scan defaults can expose blob descriptors in dataset.schema.
+            schema = dataset.lance_schema.to_pyarrow()
             if columns is None:
                 names = list(schema.names)
             elif isinstance(columns, list):
@@ -274,7 +275,7 @@ class LanceDatasource(Datasource):
             else:
                 return None
             fields = [schema.field(name) for name in names]
-            if not fields or any(_is_blob_field(field) for field in fields):
+            if not fields or any(_contains_blob(field) for field in fields):
                 return None
 
             row_bytes = 0.0
@@ -286,8 +287,11 @@ class LanceDatasource(Datasource):
                 else:
                     row_bytes += width
             fragments = self.fragments
+            include_deleted = bool(self._scanner_options.get("include_deleted_rows"))
             if variable:
-                sampled = self._sample_row_bytes(dataset, fragments, variable)
+                sampled = self._sample_row_bytes(
+                    dataset, fragments, variable, include_deleted
+                )
                 if sampled is None:
                     return None
                 row_bytes += sampled
@@ -295,7 +299,10 @@ class LanceDatasource(Datasource):
                 row_bytes += _ROW_ID_BYTES
             if self._with_metadata:
                 row_bytes += _METADATA_ROW_BYTES
-            total_rows = sum(fragment.count_rows() for fragment in fragments)
+            total_rows = sum(
+                fragment.physical_rows if include_deleted else fragment.count_rows()
+                for fragment in fragments
+            )
             return int(total_rows * row_bytes)
         except Exception as e:
             # The estimate is advisory: never fail the read over it, and keep
@@ -311,6 +318,7 @@ class LanceDatasource(Datasource):
         dataset: lance.LanceDataset,
         fragments: list[lance.LanceFragment],
         columns: list[str],
+        include_deleted: bool,
     ) -> Optional[float]:
         """Sample one nonempty batch per selected fragment on the driver."""
         stride = -(-len(fragments) // _ESTIMATE_SAMPLE_FRAGMENTS)
@@ -322,11 +330,13 @@ class LanceDatasource(Datasource):
                 limit=_ESTIMATE_SAMPLE_ROWS,
                 batch_size_bytes=_ESTIMATE_SAMPLE_BYTES,
                 batch_readahead=1,
+                include_deleted_rows=include_deleted,
+                with_row_id=include_deleted,
             )
             with scanner.to_reader() as reader:
                 for batch in reader:
                     if batch.num_rows:
-                        sample_bytes += batch.nbytes
+                        sample_bytes += batch.select(columns).nbytes
                         sample_rows += batch.num_rows
                         del batch
                         break
@@ -391,6 +401,13 @@ def _read_fragments_with_retry(
             _read_fragments, fragment_ids, lance_ds, scanner_options, with_metadata
         ),
         **retry_params,
+    )
+
+
+def _contains_blob(field: pa.Field[Any]) -> bool:
+    dtype = field.type
+    return _is_blob_field(field) is not None or any(
+        _contains_blob(dtype.field(i)) for i in range(dtype.num_fields)
     )
 
 

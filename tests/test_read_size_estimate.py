@@ -153,6 +153,20 @@ class TestInMemoryEstimate:
 
         assert estimate == (ROWS // 2) * 8
 
+    def test_include_deleted_rows(self, tmp_path: Path) -> None:
+        path = str(tmp_path / "deletions")
+        ds = lance.write_dataset(
+            pa.table({"id": range(10), "name": ["a"] + ["x" * 100] * 9}), path
+        )
+        ds.delete("id != 0")
+        options: dict[str, Any] = {"include_deleted_rows": True, "with_row_id": True}
+        names = ds.to_table(columns=["name"], **options)["name"]
+        assert _estimate(path, columns=["id"]) == 8
+        assert _estimate(path, columns=["id"], scanner_options=options.copy()) == 160
+        assert _estimate(path, columns=["name"], scanner_options=options.copy()) == (
+            names.nbytes + 10 * 8
+        )
+
     def test_row_id_and_metadata_columns_are_counted(
         self, wide_table_path: str
     ) -> None:
@@ -216,6 +230,19 @@ class TestFileSizeFallback:
         assert _estimate(path, columns=["blob"]) == _file_sizes(path)
         assert _estimate(path) == _file_sizes(path)
         assert _estimate(path, columns=["id"]) == 3 * 8
+
+    def test_blob_in_struct_and_default_scan_options(self, tmp_path: Path) -> None:
+        path = str(tmp_path / "blobs")
+        blobs = lance.blob_array([b"x" * 65536] * 4)
+        info = pa.StructArray.from_arrays([blobs], names=["payload"])
+        table = pa.table({"id": range(4), "info": info, "blob": blobs})
+        lance.write_dataset(table, path, data_storage_version="2.2")
+
+        size = _file_sizes(path)
+        defaults = {"default_scan_options": {"batch_size": 64}}
+        assert _estimate(path, columns=["info"]) == size
+        assert _estimate(path, columns=["blob"], dataset_options=defaults) == size
+        assert _estimate(path, columns=["id"], dataset_options=defaults) == 32
 
     def test_sampling_failure_does_not_fail_the_read(
         self, wide_table_path: str, caplog: pytest.LogCaptureFixture
