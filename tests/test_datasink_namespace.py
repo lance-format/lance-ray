@@ -16,6 +16,7 @@ from lance_ray.datasink import LanceDatasink
 from lance_ray.utils import get_or_create_namespace
 
 WriteMode = Literal["create", "append", "overwrite"]
+ManagedTable = tuple[dict[str, Any], dict[str, Any]]
 
 #: ``(location, storage_options)`` as returned by the namespace table calls.
 TableInfo = tuple[Optional[str], Optional[dict[str, str]]]
@@ -100,6 +101,126 @@ def test_managed_overwrite_keeps_fragment_field_ids(
         )
         assert reader.version == 3
         assert reader.to_table().equals(data)
+
+
+@pytest.fixture
+def managed_table(tmp_path: Path) -> ManagedTable:
+    props = {"root": str(tmp_path), "table_version_tracking_enabled": "true"}
+    table_id = ["events"]
+    return (
+        dict(namespace_impl="dir", namespace_properties=props, table_id=table_id),
+        dict(namespace_client=ln.connect("dir", props), table_id=table_id),
+    )
+
+
+@pytest.mark.parametrize("staged", [False, True], ids=["batch", "staged"])
+@pytest.mark.parametrize("change", ["drop", "metadata", "add"])
+def test_managed_overwrite_uses_transaction_schema(
+    managed_table: ManagedTable, staged: bool, change: str
+) -> None:
+    args, nsargs = managed_table
+    data = pa.table({"a": [1], "b": [2]})
+    ds = lance.write_dataset(data, **nsargs)
+    replacement = pa.table({"a": [10], "b": [20]})
+    if change == "drop":
+        replacement = replacement.select(["a"])
+    elif change == "add":
+        replacement = replacement.append_column("c", pa.array([30]))
+    else:
+        replacement = replacement.replace_schema_metadata({"source": "new"})
+    if staged:
+        writer = lr.LanceFragmentWriter(ds.uri, mode="overwrite", **args)
+        committer = lr.LanceFragmentCommitter(mode="overwrite", **args)
+        committer.on_write_start()
+        committer.on_write_complete([committer.write([writer(replacement)], None)])
+    else:
+        sink = LanceDatasink(mode="overwrite", **args)
+        sink.on_write_start()
+        sink.on_write_complete([sink.write([replacement], None)])
+    reader = lance.dataset(**nsargs)
+    assert reader.version == 2
+    assert reader.to_table().equals(replacement, check_metadata=True)
+
+
+@pytest.mark.parametrize("staged", [False, True], ids=["batch", "staged"])
+@pytest.mark.parametrize("change", ["order", "metadata", "none"])
+def test_managed_first_version_checks_every_task_schema(
+    managed_table: ManagedTable, staged: bool, change: str
+) -> None:
+    args, nsargs = managed_table
+    sink_type = lr.LanceFragmentCommitter if staged else LanceDatasink
+    sink = sink_type(mode="create", **args)
+    sink.on_write_start()
+    first = pa.table({"a": [1], "b": [2]})
+    second = pa.table({"a": [10], "b": [20]})
+    if change == "order":
+        second = second.select(["b", "a"])
+    elif change == "metadata":
+        second = second.replace_schema_metadata({"source": "other"})
+    tables = [first, second]
+    if staged:
+        writer = lr.LanceFragmentWriter(sink.dataset_uri, **args)
+        tables = [writer(table) for table in tables]
+    results = [sink.write([table], None) for table in tables]
+    if change == "none":
+        sink.on_write_complete(results)
+        assert (
+            lance.dataset(**nsargs).to_table().equals(pa.concat_tables([first, second]))
+        )
+    else:
+        with pytest.raises(ValueError, match="different schemas"):
+            sink.on_write_complete(results)
+        versions = nsargs["namespace_client"].list_table_versions(
+            ln.ListTableVersionsRequest(id=args["table_id"])
+        )
+        assert not versions.versions
+        with pytest.raises(ValueError, match="was not found"):
+            lance.dataset(sink.dataset_uri)
+
+
+@pytest.mark.parametrize("stage_before", [False, True])
+def test_managed_first_publication_cannot_replace_concurrent_writer(
+    managed_table: ManagedTable, stage_before: bool
+) -> None:
+    args, nsargs = managed_table
+    sink = lr.LanceFragmentCommitter(mode="overwrite", **args)
+    data = pa.table({"b": [20]})
+    if stage_before:
+        receipt = lr.LanceFragmentWriter(sink.dataset_uri, **args)(data)
+    ds = lance.write_dataset(pa.table({"a": [1], "b": [2]}), mode="overwrite", **nsargs)
+    ds.drop_columns(["a"])
+    sink.on_write_start()
+    if stage_before:
+        results = sink.write([receipt], None)
+        with pytest.raises(OSError):
+            sink.on_write_complete([results])
+    else:
+        # The new dataset has a sparse field ID for b.
+        receipt = lr.LanceFragmentWriter(ds.uri, **args)(data)
+        with pytest.raises(ValueError, match="after the managed table's first version"):
+            sink.write([receipt], None)
+    reader = lance.dataset(**nsargs)
+    assert reader.version == 2
+    assert reader.to_table().to_pylist() == [{"b": 2}]
+
+
+@pytest.mark.parametrize("mode", ["append", "overwrite"])
+def test_managed_commit_rejects_incompatible_write_modes(
+    managed_table: ManagedTable, mode: WriteMode
+) -> None:
+    args, nsargs = managed_table
+    data = pa.table({"a": [1], "b": [2]})
+    ds = lance.write_dataset(data, **nsargs)
+    writer = lr.LanceFragmentWriter(ds.uri, mode="overwrite", **args)
+    sink = lr.LanceFragmentCommitter(mode=mode, **args)
+    sink.on_write_start()
+    receipts = [writer(data)]
+    if mode == "overwrite":
+        receipts.append(lr.LanceFragmentWriter(ds.uri, **args)(data))
+    results = sink.write(receipts, None)
+    with pytest.raises(ValueError, match="append|write modes"):
+        sink.on_write_complete([results])
+    assert lance.dataset(**nsargs).version == 1
 
 
 @pytest.mark.parametrize("replace_fields", [False, True])

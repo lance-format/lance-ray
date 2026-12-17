@@ -21,6 +21,7 @@ from ray.data._internal.util import _check_import
 from ray.data.datasource.datasink import Datasink, WriteResult
 
 from .fragment import (
+    FragmentSchema,
     FragmentStream,
     FragmentStreamFactory,
     prepare_fragment_write_options,
@@ -39,7 +40,7 @@ from .utils import (
 if TYPE_CHECKING:
     from lance import LanceDataset
     from lance.fragment import FragmentMetadata
-    from lance.lance import LanceSchema
+    from lance.schema import LanceSchema
     from lance_namespace import LanceNamespace
 
     import pandas as pd
@@ -47,6 +48,13 @@ if TYPE_CHECKING:
 #: Staged managed fragments also carry their original read version.
 WriteReceipt = tuple[bytes, bytes] | tuple[bytes, bytes, int]
 WriteReturn = Sequence[WriteReceipt]
+
+
+def _same_lance_schema(left: "LanceSchema", right: "LanceSchema") -> bool:
+    # Lance equality checks field IDs but ignores top-level schema metadata.
+    return left == right and left.to_pyarrow().equals(
+        right.to_pyarrow(), check_metadata=True
+    )
 
 
 def _declare_table_with_fallback(
@@ -315,6 +323,53 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
             if self.mode == "append" and self.schema is None:
                 self.schema = ds.schema
 
+    def _check_fragment_schema(
+        self, previous: Optional[FragmentSchema], schema: FragmentSchema
+    ) -> None:
+        if self.mode == "append":
+            if not isinstance(schema, pa.Schema):
+                raise ValueError("Cannot append fragments staged for overwrite")
+            return
+        if previous is None:
+            return
+        if isinstance(previous, pa.Schema) and isinstance(schema, pa.Schema):
+            if not self._managed_versioning or previous.equals(
+                schema, check_metadata=True
+            ):
+                return
+        elif (
+            not isinstance(previous, pa.Schema)
+            and not isinstance(schema, pa.Schema)
+            and _same_lance_schema(previous, schema)
+        ):
+            return
+        raise ValueError(
+            "Cannot publish fragments with different schemas or write modes"
+        )
+
+    def _schema_for_append_fragments(
+        self, schema: pa.Schema, versions: set[int]
+    ) -> "LanceSchema":
+        # Default staged writers use append IDs. They can replace the data
+        # only when the entire original schema is still in effect.
+        planned = self._overwrite_schema
+        if planned is None or not planned.to_pyarrow().equals(
+            schema, check_metadata=True
+        ):
+            raise ValueError(
+                "Restage with LanceFragmentWriter(mode='overwrite') "
+                "to replace the managed table schema."
+            )
+        for version in versions:
+            if version != self.read_version and not _same_lance_schema(
+                self._open_dataset(version).lance_schema, planned
+            ):
+                raise ValueError(
+                    "Staged fragments have different Lance field identities "
+                    "from the planned managed overwrite."
+                )
+        return planned
+
     def on_write_complete(
         self,
         write_result: WriteResult[WriteReturn] | list[WriteReturn],
@@ -348,54 +403,39 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
             return
 
         fragments: list[FragmentMetadata] = []
-        schema: Optional[pa.Schema] = None
-        planned_schema = (
-            self._overwrite_schema.to_pyarrow()
-            if self._overwrite_schema is not None
-            else None
-        )
+        schema: Optional[FragmentSchema] = None
+        schema_bytes: Optional[bytes] = None
         staged_versions: set[int] = set()
         read_version = self.read_version
         for batch in write_results:
             for receipt in batch:
-                fragment = pickle.loads(receipt[0])
-                fragments.append(fragment)
-                schema = pickle.loads(receipt[1])
-                if planned_schema is not None and not planned_schema.equals(
-                    schema, check_metadata=True
-                ):
-                    raise ValueError(
-                        "Fragments for a managed overwrite must match the planned table schema."
-                    )
+                fragments.append(pickle.loads(receipt[0]))
+                # A task can return many fragments sharing the same schema.
+                if receipt[1] != schema_bytes:
+                    schema_bytes = receipt[1]
+                    candidate = pickle.loads(schema_bytes)
+                    self._check_fragment_schema(schema, candidate)
+                    schema = candidate
                 if len(receipt) == 3:
                     staged_versions.add(receipt[2])
         if staged_versions:
             # Native conflict checks must cover the oldest staged version.
             oldest = min(staged_versions)
             read_version = oldest if read_version is None else min(read_version, oldest)
-        # Check weather writer has fragments or not.
-        # Skip commit when there are no fragments.
-        if not schema:
+        if schema is None:
             return
+        commit_kwargs: dict[str, Any] = {}
+        if self._managed_versioning and self.read_version is None:
+            # An overwrite based on version zero must never rebase over a
+            # concurrent first publication.
+            read_version = 0
+            commit_kwargs["max_retries"] = 0
         op: Optional[lance.LanceOperation.BaseOperation] = None
         if self.mode in {"create", "overwrite"}:
-            if self._overwrite_schema is not None:
-                for version in staged_versions:
-                    if (
-                        version != self.read_version
-                        and self._open_dataset(version).lance_schema
-                        != self._overwrite_schema
-                    ):
-                        raise ValueError(
-                            "Staged fragments have different Lance field identities "
-                            "from the planned managed overwrite."
-                        )
-            # Fragments staged against a published table carry its Lance field
-            # IDs. Rebuilding them from Arrow would renumber surviving fields.
+            if self._managed_versioning and isinstance(schema, pa.Schema):
+                schema = self._schema_for_append_fragments(schema, staged_versions)
             op = lance.LanceOperation.Overwrite(
-                self._overwrite_schema
-                if self._overwrite_schema is not None
-                else schema,
+                schema,
                 fragments,
                 initial_bases=(
                     materialize_initial_bases(self.initial_bases)
@@ -406,9 +446,8 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
         elif self.mode == "append":
             op = lance.LanceOperation.Append(fragments)
         if op:
-            base_store_params_kwargs: dict[str, Any] = {}
             if self.base_store_params:
-                base_store_params_kwargs = {"base_store_params": self.base_store_params}
+                commit_kwargs["base_store_params"] = self.base_store_params
             lance.LanceDataset.commit(
                 self.dataset_uri,
                 op,
@@ -416,7 +455,7 @@ class _BaseLanceDatasink(Datasink[WriteReturn]):
                 storage_options=self.storage_options,
                 enable_stable_row_ids=self.enable_stable_row_ids,
                 **self.namespace_kwargs,
-                **base_store_params_kwargs,
+                **commit_kwargs,
             )
 
 
@@ -593,9 +632,13 @@ class LanceDatasink(_BaseLanceDatasink):
 
             stream = stream_factory
 
+        mode: Literal["create", "append", "overwrite"] = "append"
+        if self._managed_versioning:
+            mode = "create" if self.read_version is None else self.mode
         fragments_and_schema = write_fragment(
             stream,
             self.dataset_uri,
+            mode=mode,
             schema=self.schema,
             max_rows_per_file=self.max_rows_per_file,
             max_bytes_per_file=self.max_bytes_per_file,
@@ -679,6 +722,11 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
                 if snapshot["version"] == 0 and self.read_version is not None:
                     raise ValueError(
                         "Fragments were staged before the managed table's first version"
+                    )
+                if snapshot["version"] > 0 and self.read_version is None:
+                    raise ValueError(
+                        "Fragments were staged after the managed table's first version. "
+                        "Recreate the committer for the published table."
                     )
                 receipts.append((row["fragment"], row["schema"], snapshot["version"]))
         return receipts
