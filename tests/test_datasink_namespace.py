@@ -289,20 +289,59 @@ def test_managed_first_receipt_requires_managed_committer(
             uri_sink.write([staged], None)
 
 
-def test_managed_stage_checks_storage_endpoint(managed_table: ManagedTable) -> None:
+@pytest.mark.parametrize(
+    ("option", "first", "second"),
+    [
+        ("aws_endpoint", "https://one.invalid", "https://two.invalid"),
+        ("AWS_ENDPOINT_URL_S3", "https://one.invalid", "https://two.invalid"),
+        ("aws_virtual_hosted_style_request", "true", "false"),
+        ("aws_profile", "staging", "production"),
+        ("google_base_url", "https://one.invalid", "https://two.invalid"),
+        ("azure_storage_use_emulator", "true", "false"),
+    ],
+)
+def test_managed_stage_checks_storage_endpoint(
+    managed_table: ManagedTable, option: str, first: str, second: str
+) -> None:
     args, nsargs = managed_table
     data = pa.table({"a": [1]})
     ds = lance.write_dataset(data, **nsargs)
+    # PyLance prefers the service endpoint and canonical key spelling.
+    # A shared fallback, even one inserted last, must not mask a difference.
+    options = {"aws_endpoint": "https://fallback.invalid"}
+    if option == "aws_endpoint":
+        options = {"AWS_ENDPOINT": "https://fallback.invalid"}
     sink = lr.LanceFragmentCommitter(
-        mode="append", storage_options={"aws_endpoint": "https://one.invalid"}, **args
+        mode="append", storage_options={option: first, **options}, **args
     )
     sink.on_write_start()
     writer = lr.LanceFragmentWriter(
-        ds.uri, storage_options={"aws_endpoint": "https://two.invalid"}, **args
+        ds.uri, storage_options={option: second, **options}, **args
     )
     with pytest.raises(ValueError, match="different managed table"):
         sink.write([writer(data)], None)
     assert lance.dataset(**nsargs).version == 1
+
+
+def test_managed_create_allows_refreshed_credentials(
+    managed_table: ManagedTable,
+) -> None:
+    args, nsargs = managed_table
+    endpoint = "https://store.invalid"
+    sink = lr.LanceFragmentCommitter(
+        mode="create",
+        storage_options={"aws_endpoint_url_s3": endpoint, "aws_session_token": "new"},
+        **args,
+    )
+    sink.on_write_start()
+    writer = lr.LanceFragmentWriter(
+        sink.dataset_uri,
+        storage_options={"aws_session_token": "old", "aws_endpoint_url_s3": endpoint},
+        **args,
+    )
+    data = pa.table({"a": [1]})
+    sink.on_write_complete([sink.write([writer(data)], None)])
+    assert lance.dataset(**nsargs).to_table().equals(data)
 
 
 def test_staged_append_rejects_recreated_table(managed_table: ManagedTable) -> None:

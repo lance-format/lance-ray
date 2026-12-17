@@ -438,9 +438,11 @@ class LanceFragmentWriter:
         - namespace.create_empty_table(CreateEmptyTableRequest(id=table_id)) to create new table
 
         Use the returned location as the URI. For a managed table, also pass the
-        same namespace configuration, table ID, storage endpoints and initial
-        bases to this writer and the committer. A published version is
-        identified by its version number and transaction ID.
+        same namespace configuration, table ID, storage routing options and
+        initial bases to this writer and the committer. Environment and
+        profile settings must resolve to the same stores on every worker.
+        Keep staged files intact until publication. A declared table has
+        no transaction ID until its first version is published.
     mode : {"create", "append", "overwrite"}, default "append"
         Use ``overwrite`` on both writer and committer to replace the schema.
         A managed table without a published version is staged as a create.

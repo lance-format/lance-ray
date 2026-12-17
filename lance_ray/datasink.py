@@ -686,9 +686,10 @@ class LanceFragmentCommitter(_BaseLanceDatasink):
     lance file.
 
     A managed table requires fragments staged with the same namespace,
-    table ID, storage endpoints and initial bases. Published versions must
-    have a readable transaction ID. Restage legacy two-column receipts before
-    publishing to a managed table.
+    table ID, storage routing options and initial bases. Published versions
+    must have a readable transaction ID. Restage legacy two-column receipts
+    before publishing to a managed table. Do not drop the table or delete
+    uncommitted files during a write, including before the first publication.
     """
 
     @property

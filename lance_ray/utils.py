@@ -62,34 +62,54 @@ def fragment_target(
 ) -> bytes:
     """Bind relative file paths to the same stores without shipping credentials."""
 
-    def endpoints(options: Optional[dict[str, Any]]) -> dict[str, str]:
+    # Bind explicit storage routing, including provider-specific overrides.
+    # Keep original keys: Lance prefers canonical spellings over case variants
+    # regardless of insertion order. Vended credentials can change mid-write.
+    routing_keys = (
+        "endpoint",
+        "endpoint_url",
+        "endpoint_url_s3",
+        "virtual_hosted_style_request",
+        "enable_virtual_host_style",
+        "profile",
+        "region",
+        "account_name",
+        "use_emulator",
+        "base_url",
+        "use_opendal",
+        "goosefs_master_addr",
+        "root",
+    )
+
+    def routing(options: Optional[dict[str, Any]]) -> dict[str, str]:
         return {
-            key.lower(): str(value).rstrip("/")
+            key: str(value)
             for key, value in (options or {}).items()
-            if key.lower().endswith(("endpoint", "endpoint_url", "account_name"))
+            if key.lower().endswith(routing_keys)
         }
 
     # A namespace can vend credentials for an independent URI.
     if table_id is None:
         namespace_impl = namespace_properties = None
-    props = namespace_properties or {}
+    props = dict(namespace_properties or {})
+    root = props.pop("root", None)
     bases = sorted(
         (b["id"], normalize_table_location(b["path"]), b["is_dataset_root"], b["name"])
         for b in initial_bases or []
     )
     stores = {
-        normalize_table_location(path): resolved
+        path: resolved
         for path, params in (base_store_params or {}).items()
-        if (resolved := endpoints(params))
+        if (resolved := routing(params))
     }
     target = (
         normalize_table_location(uri),
         table_id,
         namespace_impl,
         props.get("uri", "").rstrip("/"),
-        normalize_table_location(props["root"]) if props.get("root") else None,
-        endpoints(props),
-        endpoints(storage_options),
+        normalize_table_location(root) if root else None,
+        routing(props),
+        routing(storage_options),
         stores,
         bases,
     )
