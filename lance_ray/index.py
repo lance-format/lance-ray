@@ -775,18 +775,7 @@ def create_scalar_index(
     if name is None:
         name = f"{column}_idx"
 
-    if _index_exists(dataset, name):
-        if not replace:
-            raise ValueError(
-                f"Index with name '{name}' already exists. Set replace=True "
-                "to replace it."
-            )
-        if not use_segment_workflow:
-            # Lance 4.0.0: fragment_ids + replace=True may hit an unimplemented path.
-            # Keep the existing driver-side replacement behavior for the legacy workflow.
-            dataset.drop_index(name)
-
-    read_version = dataset.version
+    # Validate the fragment selection before dropping an existing legacy index.
     fragments = dataset.get_fragments()
     if not fragments:
         raise ValueError("Dataset contains no fragments")
@@ -813,6 +802,20 @@ def create_scalar_index(
     fragment_batches = _distribute_fragments_balanced(
         fragments, num_segments=requested_num_segments, logger=logger
     )
+
+    if _index_exists(dataset, name):
+        if not replace:
+            raise ValueError(
+                f"Index with name '{name}' already exists. Set replace=True "
+                "to replace it."
+            )
+        if not use_segment_workflow:
+            # Lance 4.0.0: fragment_ids + replace=True may hit an unimplemented path.
+            # Keep the existing driver-side replacement behavior for the legacy workflow.
+            dataset.drop_index(name)
+
+    # A legacy drop advances the dataset version without changing the fragments.
+    read_version = dataset.version
     pool_workers = min(num_workers, len(fragment_batches))
     if pool_workers < num_workers:
         logger.info(
