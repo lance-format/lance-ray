@@ -1,11 +1,15 @@
+import hashlib
+import json
 import os
 import sys
 from collections.abc import Iterable, Sequence
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
+from urllib.parse import unquote, urlparse
 
 if TYPE_CHECKING:
-    from lance_namespace import LanceNamespace
+    from lance import LanceDataset
+    from lance_namespace import DescribeTableResponse, LanceNamespace
 
 T = TypeVar("T")
 
@@ -15,56 +19,154 @@ _NAMESPACE_CACHE_SIZE = int(os.environ.get("LANCE_RAY_NAMESPACE_CACHE_SIZE", "16
 _PYLANCE_5 = (5, 0, 0)
 
 
-def normalize_initial_bases(
-    initial_bases: Optional[list[Any]],
-) -> Optional[list[dict[str, Any]]]:
-    """Convert Lance DatasetBasePath objects into Ray-serializable specs.
+def managed_table_has_version(
+    namespace: "LanceNamespace", table_id: list[str], table: "DescribeTableResponse"
+) -> bool:
+    """A managed table can be declared before its first version is published."""
+    if getattr(table, "managed_versioning", None) is not True:
+        return False
+    if table.is_only_declared is not None:
+        return not table.is_only_declared
+    from lance_namespace import ListTableVersionsRequest
 
-    If a base path does not specify an ``id`` (or uses the pylance
-    default of 0), a unique id is auto-assigned starting from 1
-    (id 0 is reserved for the dataset root).  This mirrors the
-    auto-assignment that pylance's Rust layer performs inside
-    ``write_dataset`` / ``write_fragments(return_transaction=True)``,
-    which lance-ray bypasses by splitting write and commit into
-    separate steps.
+    versions = namespace.list_table_versions(
+        ListTableVersionsRequest(id=table_id, descending=True, limit=1)
+    )
+    return bool(versions.versions)
+
+
+def normalize_table_location(location: str) -> str:
+    """Normalize a location so equivalent spellings compare equal.
+
+    Local paths and ``file://`` URIs are compared in normalized filesystem
+    form, so ``/tmp/t.lance``, ``file:///tmp/t.lance`` and ``/tmp/./t.lance``
+    all denote the same dataset. Every other scheme only loses a trailing
+    slash: object-store keys are literal, so a ``.`` segment is key data
+    rather than navigation and must not be collapsed.
+    """
+    parsed = urlparse(location)
+    if parsed.scheme and parsed.scheme.lower() != "file":
+        return location.rstrip("/")
+    path = unquote(parsed.path) if parsed.scheme else location
+    return os.path.normpath(path)
+
+
+def fragment_target(
+    uri: str,
+    table_id: Optional[list[str]],
+    namespace_impl: Optional[str],
+    namespace_properties: Optional[dict[str, str]],
+    storage_options: Optional[dict[str, Any]],
+    base_store_params: Optional[dict[str, dict[str, Any]]],
+    initial_bases: Optional[list[dict[str, Any]]],
+) -> bytes:
+    """Bind relative file paths to the same stores without shipping credentials."""
+
+    # Bind explicit storage routing, including provider-specific overrides.
+    # Keep original keys: Lance prefers canonical spellings over case variants
+    # regardless of insertion order. Vended credentials can change mid-write.
+    routing_keys = (
+        "endpoint",
+        "endpoint_url",
+        "endpoint_url_s3",
+        "virtual_hosted_style_request",
+        "enable_virtual_host_style",
+        "profile",
+        "region",
+        "account_name",
+        "use_emulator",
+        "base_url",
+        "use_opendal",
+        "goosefs_master_addr",
+        "root",
+    )
+
+    def routing(options: Optional[dict[str, Any]]) -> dict[str, str]:
+        return {
+            key: str(value)
+            for key, value in (options or {}).items()
+            if key.lower().endswith(routing_keys)
+        }
+
+    # A namespace can vend credentials for an independent URI.
+    if table_id is None:
+        namespace_impl = namespace_properties = None
+    props = dict(namespace_properties or {})
+    root = props.pop("root", None)
+    # Lance looks up the exact registered path. Even an empty binding
+    # overrides the shared and base_<id> storage options.
+    bases = sorted(initial_bases or [], key=lambda base: base["id"])
+    stores = {
+        path: routing(params) for path, params in (base_store_params or {}).items()
+    }
+    target = (
+        normalize_table_location(uri),
+        table_id,
+        namespace_impl,
+        props.get("uri", "").rstrip("/"),
+        normalize_table_location(root) if root else None,
+        routing(props),
+        routing(storage_options),
+        stores,
+        bases,
+    )
+    return hashlib.sha256(json.dumps(target, sort_keys=True).encode()).digest()
+
+
+def managed_transaction_id(dataset: "LanceDataset") -> str:
+    """A recreated table can reuse both the location and version number."""
+    transaction = dataset.read_transaction(dataset.version)
+    if transaction is None or not transaction.uuid:
+        raise ValueError("Cannot verify the managed snapshot's transaction")
+    return transaction.uuid
+
+
+def base_spec(base: Any) -> dict[str, Any]:
+    """Preserve the exact base binding returned by a native transaction."""
+    if isinstance(base, dict):
+        return {
+            "path": base["path"],
+            "name": base.get("name"),
+            "is_dataset_root": base.get("is_dataset_root", False),
+            "id": base.get("id") or 0,
+        }
+    return {
+        "path": base.path,
+        "name": base.name,
+        "is_dataset_root": base.is_dataset_root,
+        "id": base.id,
+    }
+
+
+def normalize_initial_bases(
+    initial_bases: Optional[list[Any]], *, namespace: bool = False
+) -> Optional[list[dict[str, Any]]]:
+    """Allocate serializable bindings before staging and committing separately.
+
+    Lance assigns positive IDs to registered bases, including dataset roots.
+    Zero selects primary storage. Keep the legacy ID-zero root for URI writes.
     """
     if not initial_bases:
         return None
 
-    specs: list[dict[str, Any]] = []
-    next_auto_id = 1
-    for base in initial_bases:
-        raw_id = base.get("id", 0) if isinstance(base, dict) else base.id
-        is_root = (
-            base.get("is_dataset_root", False)
-            if isinstance(base, dict)
-            else base.is_dataset_root
-        )
-        if is_root:
-            assigned_id = 0
-        elif raw_id not in (0, None):
-            assigned_id = raw_id
-        else:
-            assigned_id = next_auto_id
-            next_auto_id += 1
-        specs.append(
-            {
-                "path": base["path"] if isinstance(base, dict) else base.path,
-                "name": base.get("name") if isinstance(base, dict) else base.name,
-                "is_dataset_root": is_root,
-                "id": assigned_id,
-            }
-        )
-
+    specs = [base_spec(base) for base in initial_bases]
+    reserved = {spec["id"] for spec in specs} if namespace else set()
     seen_ids: set[int] = set()
+    next_id = 1
     for spec in specs:
+        if spec["is_dataset_root"] and not namespace:
+            spec["id"] = 0
+        elif not spec["id"]:
+            while next_id in reserved:
+                next_id += 1
+            spec["id"] = next_id
+            next_id += 1
         if spec["id"] in seen_ids:
             raise ValueError(
                 f"Duplicate base path ID {spec['id']} detected. "
                 "Base path IDs must be unique."
             )
         seen_ids.add(spec["id"])
-
     return specs
 
 

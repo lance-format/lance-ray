@@ -238,7 +238,9 @@ def write_lance(
             base path URI. Used for BlobV2 references that live outside the
             dataset root.
         initial_bases: Lance DatasetBasePath objects to register when creating
-            a new dataset.
+            a new dataset. Namespace writes reserve ID zero for primary
+            storage and give registered bases positive IDs, including
+            bases with ``is_dataset_root=True``.
         target_bases: References to base paths where data should be written.
             Each string is resolved by matching base name or base path URI
             from registered bases.  In CREATE mode, references must match
@@ -273,7 +275,9 @@ def write_lance(
         allow_external_blob_outside_bases=allow_external_blob_outside_bases,
         stacklevel=2,
     )
-    initial_bases = normalize_initial_bases(initial_bases)
+    # The batch sink allocates registered base IDs before declaring the table.
+    if stream:
+        initial_bases = normalize_initial_bases(initial_bases)
     if data_storage_version is None:
         write_schema = schema
         if write_schema is None:

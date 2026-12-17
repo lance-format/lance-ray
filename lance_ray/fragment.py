@@ -4,7 +4,7 @@
 import inspect
 import pickle
 import warnings
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from itertools import chain
 from typing import (
@@ -15,13 +15,18 @@ from typing import (
     TypeAlias,
     Union,
     cast,
+    overload,
 )
 
 import pyarrow as pa
 from ray.data._internal.util import call_with_retry
 
 if TYPE_CHECKING:
+    from typing import TypedDict
+
     from lance.fragment import FragmentMetadata
+    from lance.schema import LanceSchema
+    from typing_extensions import Unpack
 
     import pandas as pd
 
@@ -35,20 +40,70 @@ __all__ = [
 
 from .pandas import pd_to_arrow
 from .utils import (
+    base_spec,
+    fragment_target,
+    get_or_create_namespace,
     get_write_fragments_kwargs,
+    managed_table_has_version,
+    managed_transaction_id,
     materialize_initial_bases,
     normalize_initial_bases,
+    normalize_table_location,
 )
 
 FragmentBlock: TypeAlias = Union[pa.Table, "pd.DataFrame", dict[str, Any]]
 FragmentStream: TypeAlias = Iterable[FragmentBlock]
 FragmentStreamFactory: TypeAlias = Callable[[], FragmentStream]
+FragmentSchema: TypeAlias = Union[pa.Schema, "LanceSchema"]
+
+if TYPE_CHECKING:
+
+    class _FragmentOptions(TypedDict, total=False):
+        schema: Optional[pa.Schema]
+        max_rows_per_file: int
+        max_bytes_per_file: Optional[int]
+        max_rows_per_group: Optional[int]
+        data_storage_version: Optional[str]
+        enable_stable_row_ids: bool
+        storage_options: Optional[dict[str, Any]]
+        base_store_params: Optional[dict[str, dict[str, Any]]]
+        initial_bases: Optional[list[Any]]
+        target_bases: Optional[list[str]]
+        target_all_bases: Optional[bool]
+        external_blob_mode: Literal["reference", "ingest"]
+        allow_external_blob_outside_bases: bool
+        namespace_impl: Optional[str]
+        namespace_properties: Optional[dict[str, str]]
+        table_id: Optional[list[str]]
+        managed_read_version: Optional[int]
+        retry_params: Optional[dict[str, Any]]
+
+
+@overload
+def write_fragment(
+    stream: FragmentStream | FragmentStreamFactory,
+    uri: str,
+    *,
+    mode: Literal["append"] = "append",
+    **kwargs: "Unpack[_FragmentOptions]",
+) -> list[tuple["FragmentMetadata", pa.Schema]]: ...
+
+
+@overload
+def write_fragment(
+    stream: FragmentStream | FragmentStreamFactory,
+    uri: str,
+    *,
+    mode: Literal["create", "overwrite"],
+    **kwargs: "Unpack[_FragmentOptions]",
+) -> list[tuple["FragmentMetadata", "LanceSchema"]]: ...
 
 
 def write_fragment(
     stream: FragmentStream | FragmentStreamFactory,
     uri: str,
     *,
+    mode: Literal["create", "append", "overwrite"] = "append",
     schema: Optional[pa.Schema] = None,
     max_rows_per_file: int = 64 * 1024 * 1024,
     max_bytes_per_file: Optional[int] = None,
@@ -66,9 +121,13 @@ def write_fragment(
     namespace_impl: Optional[str] = None,
     namespace_properties: Optional[dict[str, str]] = None,
     table_id: Optional[list[str]] = None,
+    managed_read_version: Optional[int] = None,
     retry_params: Optional[dict[str, Any]] = None,
-) -> list[tuple["FragmentMetadata", pa.Schema]]:
+) -> Sequence[tuple["FragmentMetadata", FragmentSchema]]:
     """Write uncommitted fragments, checking their total row count against input.
+
+    Create and overwrite return the transaction's Lance schema with each
+    fragment. Append returns the input Arrow schema as before.
 
     Without an explicit ``retry_params["max_attempts"]``, consume the input
     once using a streaming reader. Multiple attempts require a replayable
@@ -83,6 +142,7 @@ def write_fragment(
     No input is staged or serialized for replay. Row-count validation does not
     check content equivalence or clean up files from failed attempts.
     """
+    from lance import LanceDataset, LanceOperation
     from lance.dependencies import _PANDAS_AVAILABLE
     from lance.dependencies import pandas as pd
     from lance.fragment import DEFAULT_MAX_BYTES_PER_FILE, write_fragments
@@ -112,15 +172,24 @@ def write_fragment(
 
     def _write_fragments(
         reader: pa.RecordBatchReader, attempt_schema: pa.Schema
-    ) -> list["FragmentMetadata"]:
+    ) -> tuple[list["FragmentMetadata"], FragmentSchema]:
         write_kwargs = get_write_fragments_kwargs(
             namespace_impl, namespace_properties, table_id
         )
-        initial_bases_kwargs: dict[str, Any] = {}
-        if initial_bases:
-            initial_bases_kwargs["initial_bases"] = materialize_initial_bases(
-                initial_bases
+        # A URI destination lets PyLance discover the physical latest manifest.
+        # Use the planned catalog schema, field IDs and bases for managed writes.
+        destination: str | LanceDataset = uri
+        if managed_read_version:
+            destination = LanceDataset(
+                uri,
+                version=managed_read_version,
+                storage_options=storage_options,
+                base_store_params=base_store_params,
+                namespace_client_managed_versioning=True,
+                **write_kwargs,
             )
+        if initial_bases:
+            write_kwargs["initial_bases"] = materialize_initial_bases(initial_bases)
 
         optional_write_kwargs = _get_optional_write_fragments_kwargs(
             write_fragments,
@@ -131,10 +200,7 @@ def write_fragment(
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
         )
 
-        return write_fragments(
-            reader,
-            uri,
-            return_transaction=False,
+        write_kwargs.update(
             schema=attempt_schema,
             max_rows_per_file=max_rows_per_file,
             max_rows_per_group=max_rows_per_group,
@@ -142,12 +208,36 @@ def write_fragment(
             data_storage_version=data_storage_version,
             enable_stable_row_ids=enable_stable_row_ids,
             storage_options=storage_options,
-            **write_kwargs,
-            **initial_bases_kwargs,
             **optional_write_kwargs,
         )
+        if mode == "append":
+            fragments = write_fragments(
+                reader, destination, return_transaction=False, **write_kwargs
+            )
+            return fragments, attempt_schema
 
-    def write_once() -> tuple[list["FragmentMetadata"], Optional[pa.Schema], int]:
+        transaction = write_fragments(
+            reader, destination, mode=mode, return_transaction=True, **write_kwargs
+        )
+        operation = transaction.operation
+        if not isinstance(operation, LanceOperation.Overwrite) or isinstance(
+            operation.new_schema, pa.Schema
+        ):
+            raise ValueError("Expected a native Lance schema for the overwrite")
+        if (
+            managed_read_version is not None
+            and transaction.read_version != managed_read_version
+        ):
+            raise ValueError("Fragment transaction used a different managed version")
+        if (
+            initial_bases
+            and [base_spec(base) for base in operation.initial_bases or []]
+            != initial_bases
+        ):
+            raise ValueError("Fragment transaction used different initial bases")
+        return list(operation.fragments), operation.new_schema
+
+    def write_once() -> tuple[list["FragmentMetadata"], Optional[FragmentSchema], int]:
         with ExitStack() as resources:
             stream_iter = iter(stream() if callable(stream) else stream)
             if callable(stream) or not isinstance(stream, Iterator):
@@ -188,12 +278,12 @@ def write_fragment(
             reader = resources.enter_context(
                 pa.RecordBatchReader.from_batches(attempt_schema, batches)
             )
-            fragments = _write_fragments(reader, attempt_schema)
+            fragments, fragment_schema = _write_fragments(reader, attempt_schema)
             # Include an unexpected unread remainder so an early return from
             # the writer cannot hide missing rows.
             for _ in reader:
                 pass
-            return fragments, attempt_schema, input_rows
+            return fragments, fragment_schema, input_rows
 
     fragments, result_schema, input_rows = call_with_retry(write_once, **retry_params)
     fragment_rows = sum(fragment.num_rows for fragment in fragments)
@@ -349,8 +439,16 @@ class LanceFragmentWriter:
         - namespace.describe_table(DescribeTableRequest(id=table_id)) to get existing table
         - namespace.create_empty_table(CreateEmptyTableRequest(id=table_id)) to create new table
 
-        Then use the returned location as the uri. This ensures all distributed workers
-        write to the same resolved location.
+        Use the returned location as the URI. For a managed table, also pass the
+        same namespace configuration, table ID, storage routing options and
+        initial bases to this writer and the committer. Environment and
+        profile settings must resolve to the same stores on every worker.
+        Keep staged files intact until publication. A declared table has
+        no transaction ID until its first version is published.
+    mode : {"create", "append", "overwrite"}, default "append"
+        Use ``overwrite`` on both writer and committer to replace the schema.
+        A managed table without a published version is staged as a create.
+        Append staging reuses the existing field IDs.
     transform : Callable[[pa.Table], Union[pa.Table, Iterable[pa.Table]]], optional
         A callable to transform the input batch. Default is None. Each retry
         invokes it again with the same original Arrow table. It must produce
@@ -417,6 +515,7 @@ class LanceFragmentWriter:
         self,
         uri: str,
         *,
+        mode: Literal["create", "append", "overwrite"] = "append",
         transform: Optional[Callable[[pa.Table], pa.Table | Iterable[pa.Table]]] = None,
         schema: Optional[pa.Schema] = None,
         max_rows_per_file: int = 1024 * 1024,
@@ -457,6 +556,7 @@ class LanceFragmentWriter:
         )
 
         self.uri = uri
+        self.mode = mode
         self.schema = schema
         self.transform = transform if transform is not None else lambda x: x
 
@@ -467,7 +567,9 @@ class LanceFragmentWriter:
         self.enable_stable_row_ids = enable_stable_row_ids
         self.storage_options = storage_options
         self.base_store_params = base_store_params
-        self.initial_bases = normalize_initial_bases(initial_bases)
+        self.initial_bases = normalize_initial_bases(
+            initial_bases, namespace=namespace_impl is not None and table_id is not None
+        )
         self.target_bases = target_bases
         self.target_all_bases = target_all_bases
         self.external_blob_mode = external_blob_mode
@@ -476,6 +578,52 @@ class LanceFragmentWriter:
         self.namespace_properties = namespace_properties
         self.table_id = table_id
         self.retry_params = retry_params
+        self._managed_read_version: Optional[int] = None
+        self._transaction_id: Optional[str] = None
+        self._target_kind: Literal["uri", "namespace", "managed"] = "namespace"
+        if namespace_impl is not None and table_id is not None:
+            from lance import LanceDataset
+            from lance_namespace import DescribeTableRequest, TableNotFoundError
+
+            namespace = get_or_create_namespace(namespace_impl, namespace_properties)
+            if namespace is not None:
+                try:
+                    table = namespace.describe_table(
+                        DescribeTableRequest(id=table_id, check_declared=True)
+                    )
+                except TableNotFoundError:
+                    # A committer may declare this location after the writer
+                    # is constructed. Stage a native first-version schema.
+                    self._managed_read_version = 0
+                    self.mode = "create"
+                    return
+                if getattr(table, "managed_versioning", None) is True:
+                    self._managed_read_version = 0
+                    if table.location is None or normalize_table_location(
+                        uri
+                    ) != normalize_table_location(table.location):
+                        # The namespace can vend credentials for another URI.
+                        # Its table is not the destination of these fragments.
+                        self._target_kind = "uri"
+                        return
+                    self._target_kind = "managed"
+                    self.storage_options = {
+                        **(storage_options or {}),
+                        **(table.storage_options or {}),
+                    }
+                    if not managed_table_has_version(namespace, table_id, table):
+                        self.mode = "create"
+                        return
+                    dataset = LanceDataset(
+                        uri,
+                        storage_options=self.storage_options,
+                        base_store_params=base_store_params,
+                        namespace_client=namespace,
+                        table_id=table_id,
+                        namespace_client_managed_versioning=True,
+                    )
+                    self._managed_read_version = dataset.version
+                    self._transaction_id = managed_transaction_id(dataset)
 
     def __call__(
         self, batch: Union[pa.Table, "pd.DataFrame", dict[str, Any]]
@@ -513,6 +661,7 @@ class LanceFragmentWriter:
         fragments = write_fragment(
             stream_factory,
             self.uri,
+            mode=self.mode,
             schema=self.schema,
             max_rows_per_file=self.max_rows_per_file,
             max_rows_per_group=self.max_rows_per_group,
@@ -529,11 +678,42 @@ class LanceFragmentWriter:
             namespace_impl=self.namespace_impl,
             namespace_properties=self.namespace_properties,
             table_id=self.table_id,
+            managed_read_version=None
+            if self._target_kind == "uri"
+            else self._managed_read_version,
             retry_params=self.retry_params,
         )
-        return pa.Table.from_pydict(
+        result = pa.Table.from_pydict(
             {
                 "fragment": [pickle.dumps(fragment) for fragment, _ in fragments],
                 "schema": [pickle.dumps(schema) for _, schema in fragments],
             }
         )
+        if self._managed_read_version is not None:
+            snapshot = {
+                "target": fragment_target(
+                    self.uri,
+                    None if self._target_kind == "uri" else self.table_id,
+                    self.namespace_impl,
+                    self.namespace_properties,
+                    self.storage_options,
+                    self.base_store_params,
+                    self.initial_bases,
+                ),
+                "version": self._managed_read_version,
+                "managed": self._target_kind == "managed",
+                "transaction": self._transaction_id,
+            }
+            snapshot_type = pa.struct(
+                [
+                    ("target", pa.binary(32)),
+                    ("version", pa.uint64()),
+                    ("managed", pa.bool_()),
+                    ("transaction", pa.string()),
+                ]
+            )
+            result = result.append_column(
+                "_lance_managed_snapshot",
+                pa.array([snapshot] * len(fragments), type=snapshot_type),
+            )
+        return result
