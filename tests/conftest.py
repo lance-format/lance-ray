@@ -6,6 +6,11 @@ import sys
 import tempfile
 from collections.abc import Iterator
 
+# Ray reads this setting while importing ``ray_constants``.  Set it before the
+# ``ray`` import below so ``uv run pytest`` uses the already-active interpreter
+# instead of asking every worker to build another project environment.
+os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
+
 import pytest
 import ray
 
@@ -32,12 +37,6 @@ def ray_context() -> Iterator[None]:
     directory. Set ``RAY_TEST_ADDRESS`` (e.g. ``auto`` or ``host:port``) to
     connect to an existing cluster instead.
     """
-    # In containerized environments with PID namespace isolation,
-    # ``psutil.Process().parents()`` raises ``NoSuchProcess``.  Ray 2.48+
-    # calls this inside ``_get_uv_run_cmdline`` during ``ray.init()``.
-    # Disable the uv runtime-env hook entirely — it is not needed in tests.
-    os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
-
     # Also monkey-patch psutil calls that Ray makes before / after init
     # so that containerised PID-namespace issues do not crash the driver
     # or workers.

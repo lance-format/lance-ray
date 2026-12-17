@@ -176,9 +176,10 @@ The function returns an updated Lance dataset with the newly created vector inde
 
 ### Index Optimization (Incremental Updates)
 
-`optimize_indices()` - Incrementally update existing indices for newly appended data.
-
-This is useful when you frequently append/overwrite data and want to restore search performance without rebuilding indices from scratch.
+`optimize_indices()` updates existing indices after an append. Pass the index
+names in one call to update a mix of scalar and vector indices. Each index has
+its own fragment coverage, so two indices on the same table may have different
+work to do.
 
 #### `optimize_indices`
 
@@ -188,8 +189,13 @@ def optimize_indices(
     *,
     table_id: Optional[list[str]] = None,
     indices: Optional[list[str]] = None,
-    num_indices_to_merge: int = 1,
+    num_indices_to_merge: Optional[int] = 1,
     retrain: bool = False,
+    num_workers: Optional[int] = None,
+    ray_remote_args: Optional[dict[str, Any]] = None,
+    max_rows_per_task: Optional[int] = None,
+    max_rows_per_segment: Optional[int] = None,
+    max_rows_to_consolidate: Optional[int] = None,
     storage_options: Optional[dict[str, str]] = None,
     namespace_impl: Optional[str] = None,
     namespace_properties: Optional[dict[str, str]] = None,
@@ -201,19 +207,87 @@ def optimize_indices(
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `uri` | `str`, optional | Dataset URI. Either `uri` OR (`namespace_impl` + `table_id`) must be provided. |
-| `table_id` | `list[str]`, optional | The table identifier as a list of strings. Must be provided together with `namespace_impl`. |
-| `indices` | `list[str]`, optional | Index names to optimize. If not provided, all indices are optimized. |
-| `num_indices_to_merge` | `int`, optional | Number of delta indices to merge (default 1). Set to 0 to create a new delta index without merging. |
+| `uri` | `str`, optional | Dataset URI. Either this or the namespace parameters must be provided. |
+| `table_id` | `list[str]`, optional | The table identifier as a list of strings. |
+| `indices` | `list[str]`, optional | Names of existing indices to update together. Omitting this selects all eligible indices. |
+| `num_indices_to_merge` | `int`, optional | Number of existing segments to consider for merging. Defaults to 1 for incremental updates. For split vector updates, 0 keeps the existing live segments and merges only the new results. |
 | `retrain` | `bool`, optional | If `True`, retrain the whole index from current data (default `False`). |
+| `num_workers` | `int`, optional | Maximum size of a new Ray Pool for build and merge tasks. Omitting it runs the optimizer locally. |
+| `ray_remote_args` | `dict[str, Any]`, optional | Ray actor options for a newly created Pool, such as `{"num_cpus": 1}`. Use with `num_workers`. |
+| `max_rows_per_task` | `int`, optional | Target rows per build task. Lance groups whole fragments, so a single large fragment can exceed this target. |
+| `max_rows_per_segment` | `int`, optional | Target rows per output segment. Controls how Lance groups the task results and eligible existing segments for merging. |
+| `max_rows_to_consolidate` | `int`, optional | Row budget for consolidating existing vector segments. This leaves newly appended fragments for the next incremental update. Omit `num_indices_to_merge` in this mode. |
 | `storage_options` | `Dict[str, str]`, optional | Storage options for the dataset |
 | `namespace_impl` | `str`, optional | The namespace implementation type (e.g., `"rest"`, `"dir"`) |
-| `namespace_properties` | `Dict[str, str]`, optional | Properties for connecting to the namespace |
-| `**kwargs` | `Any` | Passed through to Lance `DatasetOptimizer.optimize_indices` |
+| `namespace_properties` | `Dict[str, str]`, optional | Constructor properties for `namespace_impl`. The driver and every Ray worker use the same properties to obtain a process-local namespace client. |
+| `**kwargs` | `Any` | Additional Lance optimization options. |
 
-#### Return Value
+#### Update a vector index and a scalar index together
 
-The function returns the Lance dataset instance (optimization is applied on storage).
+This table already has an `IVF_FLAT` index named `embedding_idx` and a
+`BTREE` index named `price_idx`. After appending rows, run the following
+on a driver whose workers can read and write the same dataset URI.
+
+```python
+import lance_ray as lr
+
+ds = lr.optimize_indices(
+    "s3://example-bucket/products.lance",
+    indices=["embedding_idx", "price_idx"],
+    num_workers=4,
+    ray_remote_args={"num_cpus": 1},
+    max_rows_per_task=100_000,
+    max_rows_per_segment=400_000,
+)
+```
+
+The driver plans both indices at one dataset version. The Pool executes build
+tasks across both indices, then merges the results in parallel by group. Each
+group belongs to one index. The driver publishes the results in a single
+commit and returns the updated Lance dataset. Data appended after planning is
+eligible for the next call. When the namespace manages table versions, the
+driver registers this commit through the namespace so other catalog readers
+can open the updated version.
+
+With both row targets omitted, Lance typically plans one build task per index.
+Set a row target to let Lance split a large index across workers when its type
+supports it. A plan can also contain merge groups that use only existing
+segments.
+
+#### Namespace parameters
+
+Namespace-backed optimization uses the same connection model as distributed
+compaction and distributed index creation. `namespace_properties` is passed to
+the `namespace_impl` constructor in the driver and in each Ray worker. The
+namespace implementation owns authentication, storage-credential vending, and
+credential refresh in each process.
+
+```python
+import lance_ray as lr
+
+updated = lr.optimize_indices(
+    namespace_impl="rest",
+    namespace_properties={"uri": "https://your-namespace.example.com"},
+    table_id=["catalog", "table"],
+    indices=["embedding_idx", "price_idx"],
+    num_workers=4,
+    ray_remote_args={"num_cpus": 1},
+)
+```
+
+The driver reconnects through the namespace to plan and commit. Each worker
+reconnects independently, opens the dataset at the version captured by the
+plan, and asks its process-local namespace client for fresh, table-scoped
+storage credentials before opening the dataset. The temporary storage options
+are used only for that task and are not copied from the driver into the Ray
+task closure. Explicit `storage_options` provide non-secret connection
+configuration and fallback values. Any storage option returned with the fresh
+credentials overrides the same key. Authentication settings passed through
+`namespace_properties` also enter the Ray task closure through the namespace
+constructor, so protect those values with the same controls used for other Ray
+task inputs and rotate them as needed. Prefer a namespace context provider when
+it can supply authentication without a static long-lived secret in the
+properties.
 
 ### Distributed Vector Search
 
@@ -440,7 +514,8 @@ updated_dataset = lr.create_scalar_index(
 
 ### Reusing a Ray Pool
 
-Creating a Ray Pool can be expensive if you repeatedly run distributed vector searches in the same process.  You can explicitly initialize a process-wide Pool with `init_global_pool()`.  After that, Lance-Ray will reuse this global Pool for `vector_search()` calls instead of creating a new local Pool each time.
+Call `init_global_pool()` to share a process-wide Pool across `vector_search()`
+calls and distributed `optimize_indices()` calls from the same driver.
 
 Use this when the same driver process will call `vector_search()` multiple times in a serial workflow:
 
@@ -462,13 +537,31 @@ finally:
     lr.clear_global_pool(close=True)
 ```
 
-`init_global_pool()` is idempotent while a global Pool exists: later calls return the existing Pool instead of replacing it.  If a global Pool exists, `vector_search()` reuses it and does not close it after the operation.  In that case, the Pool's original `processes` and `ray_remote_args` control the workers; per-call `num_workers` and `ray_remote_args` are only used when Lance-Ray has to create a local Pool for that call.  Lance-Ray logs a warning when it can determine that the requested worker count differs from the configured global Pool size.
+`init_global_pool()` returns the existing global Pool on subsequent calls.
+With a shared Pool, its original worker count and Ray actor options apply
+across operations. Lance-Ray logs a warning when the requested worker count
+differs from the known Pool size. For `optimize_indices()`, set `num_workers`
+to enable Ray execution even when a global Pool is registered.
+
+When Lance-Ray creates a Pool, it submits the requested worker count to Ray,
+together with any CPU, GPU, memory, or custom-resource requirements in
+`ray_remote_args`. Ray handles placement and queueing, which allows a
+serverless cluster's autoscaler to add capacity in response to the actor
+requests. If the workers are still waiting to start after 120 seconds,
+Lance-Ray releases the actors and raises `TimeoutError`.
+
+If a worker dies permanently during an operation, the call raises the Ray
+error. Lance-Ray unregisters a shared Pool it created, so retrying the
+operation can create a fresh Pool. To replace a Pool created by
+`init_global_pool()`, call `clear_global_pool(close=True)` so its actors are
+released, then call `set_global_pool()` with the replacement. For a Pool
+registered with `set_global_pool()`, its owner can call
+`clear_global_pool(close=False)` and then register a replacement before
+retrying.
 
 Call `clear_global_pool(close=True)` when the driver is done with the shared Pool.  If you manage the Pool lifecycle yourself, use `set_global_pool(pool)` to register it and `clear_global_pool(close=False)` to clear Lance-Ray's reference without closing the Pool.
 
 The global Pool registry is protected for basic set/get/clear operations, but the intended usage is still a single driver process that reuses the Pool serially across operations.  Avoid concurrently mutating the global Pool while other threads are running Lance-Ray operations.
-
-The current global Pool integration is limited to `vector_search()`.  The same pattern can be applied to I/O, index building, and compaction in follow-up changes.
 
 ### Index Replacement Control
 

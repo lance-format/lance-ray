@@ -6,11 +6,161 @@ inside Ray worker processes via ``runtime_env.worker_process_setup_hook``.
 
 from __future__ import annotations
 
+import inspect
+import json
 import os
 import threading
 import time
 from collections.abc import Callable
 from typing import Any, Optional
+
+from lance_namespace import (
+    DescribeTableRequest,
+    DescribeTableResponse,
+    LanceNamespace,
+)
+
+
+class RelativeLocationNamespace(LanceNamespace):
+    """A catalog that resolves a table relative to the driver's working directory."""
+
+    def namespace_id(self) -> str:
+        return "relative-location"
+
+    def describe_table(self, request: DescribeTableRequest) -> DescribeTableResponse:
+        return DescribeTableResponse(location="relative.lance")
+
+
+class ProcessRecordingNamespace(LanceNamespace):
+    """A namespace reconstructed from properties that records each process."""
+
+    def __init__(self, dataset_uri: str, marker_dir: str) -> None:
+        self.dataset_uri = dataset_uri
+        self.marker_dir = marker_dir
+        marker = os.path.join(
+            self.marker_dir, f"{os.getpid()}.{time.time_ns()}.namespace-init"
+        )
+        with open(marker, "w"):
+            pass
+
+    def namespace_id(self) -> str:
+        return "process-recording"
+
+    def describe_table(self, request: DescribeTableRequest) -> DescribeTableResponse:
+        return DescribeTableResponse(location=self.dataset_uri)
+
+
+_DRIVER_CREDENTIAL_SENTINEL = "namespace-driver-credential-must-stay-out-of-ray"
+_WORKER_CREDENTIAL_SENTINEL = "namespace-worker-vended-credential"
+_active_worker_open_marker_dir: Optional[str] = None
+_worker_open_recorder_installed = False
+
+
+class CredentialVendingProcessRecordingNamespace(LanceNamespace):
+    """Record namespace calls and vendor credentials only inside Ray workers."""
+
+    def __init__(self, dataset_uri: str, marker_dir: str) -> None:
+        self.dataset_uri = dataset_uri
+        self.marker_dir = marker_dir
+
+    def namespace_id(self) -> str:
+        return "credential-vending-process-recording"
+
+    def describe_table(self, request: DescribeTableRequest) -> DescribeTableResponse:
+        if not request.vend_credentials:
+            return DescribeTableResponse(
+                location=self.dataset_uri,
+                storage_options={
+                    "AWS_ACCESS_KEY_ID": _DRIVER_CREDENTIAL_SENTINEL,
+                },
+            )
+
+        record = {
+            "pid": os.getpid(),
+            "table_id": request.id,
+            "vend_credentials": request.vend_credentials,
+        }
+        marker = os.path.join(
+            self.marker_dir,
+            f"{os.getpid()}.{time.time_ns()}.namespace-call.json",
+        )
+        with open(marker, "w", encoding="utf-8") as handle:
+            json.dump(record, handle)
+
+        global _active_worker_open_marker_dir
+        _active_worker_open_marker_dir = self.marker_dir
+        self._install_open_recorder()
+        return DescribeTableResponse(
+            location=self.dataset_uri,
+            storage_options={
+                "AWS_ACCESS_KEY_ID": _WORKER_CREDENTIAL_SENTINEL,
+                "shared": "worker-vended-value",
+            },
+        )
+
+    @classmethod
+    def _install_open_recorder(cls) -> None:
+        _install_worker_open_recorder()
+
+
+def _install_worker_open_recorder() -> None:
+    """Record resolved dataset-open options inside a Ray worker."""
+    global _worker_open_recorder_installed
+    if _worker_open_recorder_installed:
+        return
+
+    from lance_ray import index as index_mod
+
+    original_open = index_mod._open_optimize_dataset
+
+    def recording_open(*args: Any, **kwargs: Any) -> Any:
+        def argument(name: str, position: int) -> Any:
+            if name in kwargs:
+                return kwargs[name]
+            return args[position] if len(args) > position else None
+
+        storage_options = argument("storage_options", 2)
+        namespace_impl = argument("namespace_impl", 3)
+        namespace_properties = argument("namespace_properties", 4)
+        marker_dir = _active_worker_open_marker_dir
+
+        operation = "unknown"
+        frame = inspect.currentframe()
+        while frame is not None:
+            if frame.f_code.co_name in {"build", "merge"}:
+                operation = frame.f_code.co_name
+                break
+            frame = frame.f_back
+
+        is_expected_namespace = (
+            marker_dir is not None
+            and isinstance(namespace_impl, str)
+            and namespace_impl.rsplit(".", 1)[-1]
+            == "CredentialVendingProcessRecordingNamespace"
+            and isinstance(namespace_properties, dict)
+            and namespace_properties.get("marker_dir") == marker_dir
+        )
+        if is_expected_namespace:
+            # Type narrowing for the marker directory is lost across the
+            # compound boolean above.
+            assert marker_dir is not None
+            record = {
+                "event": "open",
+                "operation": operation,
+                "pid": os.getpid(),
+                "storage_options": storage_options,
+            }
+            marker = os.path.join(
+                marker_dir,
+                f"{os.getpid()}.{time.time_ns()}.worker-open.json",
+            )
+            with open(marker, "w", encoding="utf-8") as handle:
+                json.dump(record, handle)
+
+        return original_open(*args, **kwargs)
+
+    index_mod._open_optimize_dataset = recording_open
+    _worker_open_recorder_installed = True
 
 
 def patch_memory_profiler() -> None:
@@ -79,7 +229,15 @@ def patch_psutil_for_containers() -> None:
 
     uv_runtime_env_hook._get_uv_run_cmdline = _safe_get_uv_run_cmdline
 
+    _patch_uv_runtime_env_for_tests()
     _patch_worker_log_offset()
+
+
+def _patch_uv_runtime_env_for_tests() -> None:
+    """Use Ray's normal worker environment for uv-managed test runs."""
+    os.environ["RAY_ENABLE_UV_RUN_RUNTIME_ENV"] = "0"
+    os.environ.pop("UV_PROJECT_ENVIRONMENT", None)
+    os.environ.pop("VIRTUAL_ENV", None)
 
 
 def _patch_worker_log_offset() -> None:
@@ -123,6 +281,7 @@ def setup_worker() -> None:
     """
     patch_memory_profiler()
     patch_psutil_for_containers()
+    _install_worker_open_recorder()
 
 
 # Handlers that the index pool tests run inside Ray workers. They live here,
