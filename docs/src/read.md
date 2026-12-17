@@ -21,7 +21,7 @@ Read a Lance dataset and return a Ray Dataset.
 - `uri`: The URI of the Lance dataset to read from (either uri OR namespace+table_id required)
 - `namespace`: LanceNamespace instance for metadata catalog integration (requires table_id)
 - `table_id`: Table identifier as list of strings (requires namespace)
-- `columns`: Optional list of column names to read
+- `columns`: Optional list of column names to read. Ray uses the estimated in-memory size of the selected columns to plan reads. The estimate ignores `filter`. Fixed-width columns use schema widths. For variable-width columns the driver samples one batch from each of up to eight fragments, with a 256-row limit and a 1 MiB target per batch. Expression projections and reads that include a blob column fall back to data file sizes.
 - `filter`: Optional filter expression to apply
 - `storage_options`: Optional storage configuration dictionary
 - `base_store_params`: Optional runtime storage options keyed by registered base path URI, used for BlobV2 references outside the dataset root

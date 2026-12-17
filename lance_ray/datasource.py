@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Iterator
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional, cast
@@ -21,6 +22,18 @@ from .utils import (
 
 if TYPE_CHECKING:
     import lance
+
+logger = logging.getLogger(__name__)
+
+# ``estimate_inmemory_data_size`` samples variable-width columns from up to this
+# many fragments, spread over the dataset. The byte target is approximate.
+_ESTIMATE_SAMPLE_FRAGMENTS = 8
+_ESTIMATE_SAMPLE_ROWS = 256
+_ESTIMATE_SAMPLE_BYTES = 1 << 20
+# A ``with_row_id`` scan keeps the uint64 ``_rowid`` column, and a
+# ``with_metadata`` read adds the uint64 ``_rowaddr`` and ``_fragid`` columns.
+_ROW_ID_BYTES = 8
+_METADATA_ROW_BYTES = 16
 
 
 # pylance 15 returns Blob v2 bytes as LargeBinary with this unnamed extension
@@ -237,9 +250,105 @@ class LanceDatasource(Datasource):
 
         return read_tasks
 
+    def _estimate_columns_size(self) -> Optional[int]:
+        """Estimate the in-memory size of the columns this read returns, or None.
+
+        Rows times the Arrow width of the columns: exact from the schema for
+        fixed-width types, and the mean of a sample of leading rows (from
+        spread-out fragments) for the rest, so only variable-width columns are
+        read. The filter is ignored, which can overestimate; a variable-width
+        mean taken from leading rows can be off either way.
+
+        None when the read projects expressions, includes a blob column (read
+        back as raw bytes, not the descriptors a sample sees), or the schema or
+        sample cannot be read.
+        """
+        columns = self._scanner_options.get("columns")
+        try:
+            dataset = self.lance_dataset
+            # Scan defaults can expose blob descriptors in dataset.schema.
+            schema = dataset.lance_schema.to_pyarrow()
+            if columns is None:
+                names = list(schema.names)
+            elif isinstance(columns, list):
+                names = columns
+            else:
+                return None
+            fields = [schema.field(name) for name in names]
+            if not fields or any(_contains_blob(field) for field in fields):
+                return None
+
+            row_bytes = 0.0
+            variable = []
+            for field in fields:
+                width = _fixed_width(field.type)
+                if width is None:
+                    variable.append(field.name)
+                else:
+                    row_bytes += width
+            fragments = self.fragments
+            include_deleted = bool(self._scanner_options.get("include_deleted_rows"))
+            if variable:
+                sampled = self._sample_row_bytes(
+                    dataset, fragments, variable, include_deleted
+                )
+                if sampled is None:
+                    return None
+                row_bytes += sampled
+            if self._scanner_options.get("with_row_id"):
+                row_bytes += _ROW_ID_BYTES
+            if self._with_metadata:
+                row_bytes += _METADATA_ROW_BYTES
+            total_rows = sum(
+                fragment.physical_rows if include_deleted else fragment.count_rows()
+                for fragment in fragments
+            )
+            return int(total_rows * row_bytes)
+        except Exception as e:
+            # The estimate is advisory: never fail the read over it, and keep
+            # the error text, which may carry the table URI, out of the log.
+            logger.debug(
+                "In-memory size estimate failed (%s); using file sizes",
+                type(e).__name__,
+            )
+            return None
+
+    @staticmethod
+    def _sample_row_bytes(
+        dataset: lance.LanceDataset,
+        fragments: list[lance.LanceFragment],
+        columns: list[str],
+        include_deleted: bool,
+    ) -> Optional[float]:
+        """Sample one nonempty batch per selected fragment on the driver."""
+        stride = -(-len(fragments) // _ESTIMATE_SAMPLE_FRAGMENTS)
+        sample_bytes = sample_rows = 0
+        for fragment in fragments[::stride]:
+            scanner = dataset.scanner(
+                columns=columns,
+                fragments=[fragment],
+                limit=_ESTIMATE_SAMPLE_ROWS,
+                batch_size_bytes=_ESTIMATE_SAMPLE_BYTES,
+                batch_readahead=1,
+                include_deleted_rows=include_deleted,
+                with_row_id=include_deleted,
+            )
+            with scanner.to_reader() as reader:
+                for batch in reader:
+                    if batch.num_rows:
+                        sample_bytes += batch.select(columns).nbytes
+                        sample_rows += batch.num_rows
+                        del batch
+                        break
+        return sample_bytes / sample_rows if sample_rows else None
+
     def estimate_inmemory_data_size(self) -> Optional[int]:
         if not self.fragments:
             return 0
+
+        in_memory = self._estimate_columns_size()
+        if in_memory is not None:
+            return in_memory
 
         # ``LanceFragment.data_files()`` is unannotated upstream, so pin the
         # element type here instead of returning ``Any``.
@@ -293,6 +402,30 @@ def _read_fragments_with_retry(
         ),
         **retry_params,
     )
+
+
+def _contains_blob(field: pa.Field[Any]) -> bool:
+    dtype = field.type
+    return _is_blob_field(field) is not None or any(
+        _contains_blob(dtype.field(i)) for i in range(dtype.num_fields)
+    )
+
+
+def _fixed_width(data_type: pa.DataType) -> Optional[float]:
+    """In-memory bytes per value of a fixed-width Arrow type, else None."""
+    if isinstance(data_type, pa.ExtensionType) or pa.types.is_dictionary(data_type):
+        return None
+    if pa.types.is_fixed_size_list(data_type):
+        item = _fixed_width(data_type.value_type)
+        return None if item is None else item * data_type.list_size
+    if pa.types.is_struct(data_type):
+        fields = [data_type.field(i) for i in range(data_type.num_fields)]
+        widths = [_fixed_width(field.type) for field in fields]
+        return None if None in widths else sum(cast("list[float]", widths))
+    try:
+        return float(data_type.bit_width) / 8
+    except ValueError:
+        return None
 
 
 def _is_blob_field(f: pa.Field[Any]) -> Optional[str]:
