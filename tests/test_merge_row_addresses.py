@@ -15,9 +15,69 @@ from lance_ray._rowaddr import addresses_match_fragment, with_fragment_ids
 import pandas as pd
 
 
+@pytest.mark.parametrize("tolerance,full", [(1, False), (-1, True)])
+def test_merge_rejects_skipped_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tolerance: int, full: bool
+) -> None:
+    path = str(tmp_path / "t")
+    dataset = lance.write_dataset(
+        pa.table({"id": range(32)}), path, max_rows_per_file=4
+    )
+    blocks: list[pa.Table | bytes] = []
+    for fid in range(8):
+        offsets = [0, 0, 2, 3] if fid == 3 else range(4)
+        block = pa.table(
+            {"_rowaddr": [(fid << 32) + i for i in offsets], "value": range(4)}
+        )
+        if not full:
+            block = block.append_column("_fragid", pa.array([fid] * 4))
+        blocks.append(block)
+
+    context = ray.data.DataContext.get_current()
+    with monkeypatch.context() as patch:
+        patch.setattr(context, "max_errored_blocks", tolerance)
+        source = ray.data.from_arrow(blocks)
+    assert context.max_errored_blocks == 0
+    with pytest.raises(ValueError, match="max_errored_blocks"):
+        lr.merge_columns_from(path, source, require_full_coverage=full)
+    assert source.context.max_errored_blocks == tolerance
+    fresh = lance.dataset(path)
+    assert fresh.version == dataset.version and fresh.schema.names == ["id"]
+
+
+def test_merge_omitted_fragment_with_strict_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(tmp_path / "t")
+    lance.write_dataset(pa.table({"id": range(4)}), path, max_rows_per_file=2)
+    calls = tmp_path / "calls"
+
+    def transform(batch: pa.Table) -> pa.Table:
+        with calls.open("a") as log:
+            print(batch.num_rows, file=log)
+        return batch.append_column("value", pa.array([11, 10]))
+
+    rows = ray.data.from_arrow(pa.table({"_rowaddr": [1, 0]}))
+    source = rows.map_batches(transform, batch_format="pyarrow")  # type: ignore[arg-type]
+    context = ray.data.DataContext.get_current()
+    monkeypatch.setattr(context, "max_errored_blocks", 1)
+    lr.merge_columns_from(path, source, require_full_coverage=False)
+    assert lance.dataset(path).to_table()["value"].to_pylist() == [10, 11, None, None]
+    assert context.max_errored_blocks == 1
+    assert calls.read_text().splitlines() == ["2"]
+
+
 @pytest.mark.parametrize(
     "case",
-    ["duplicate", "partial", "deleted", "wrong_fragment", "null_group", "fractional"],
+    [
+        "duplicate",
+        "partial",
+        "deleted",
+        "wrong_fragment",
+        "unknown_fragment",
+        "null_group",
+        "fractional",
+    ],
 )
 def test_reject_misaligned_managed_merge(tmp_path: Path, case: str) -> None:
     with RestAdapter(
@@ -43,6 +103,8 @@ def test_reject_misaligned_managed_merge(tmp_path: Path, case: str) -> None:
         elif case == "wrong_fragment":
             addresses = [(1 << 32) + i for i in range(4)]
             data["_fragid"] = [0] * 4
+        elif case == "unknown_fragment":
+            addresses = [(1 << 32) + i for i in range(4)]
         elif case == "null_group":
             addresses = [0, 1, 2, 3, 0]
             data["_fragid"] = [0, 0, 0, 0, None]

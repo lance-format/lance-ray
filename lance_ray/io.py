@@ -875,9 +875,11 @@ def add_columns_from(
     per-fragment commit metadata. This avoids materializing the entire dataset
     on the driver.
 
-    The transform receives the original columns (plus ``_rowaddr`` / ``_fragid``
-    for row alignment) and must return **only the new columns**. Row-address
-    columns are handled automatically — you do not need to forward them.
+    Ray Data must use the default ``max_errored_blocks=0`` so a failed
+    transform cannot silently drop rows from the merge.
+
+    Return only the new columns, with one output per input row in the same
+    order. The original row addresses are attached automatically.
 
     Examples:
         >>> import lance_ray as lr
@@ -1017,6 +1019,8 @@ def merge_columns_from(
     if absent it will be auto-derived). Every fragment in the target Lance
     dataset must be represented unless ``require_full_coverage=False``.
     Each represented fragment must include exactly one address for every live row.
+    Create the input Dataset with Ray Data's default ``max_errored_blocks=0``.
+    Otherwise Ray can discard a failed block before the merge checks coverage.
 
     The implementation uses Ray's distributed ``groupby("_fragid").map_groups``
     so that per-fragment data stays on workers and the driver only collects
@@ -1052,6 +1056,12 @@ def merge_columns_from(
 
     validate_uri_or_namespace(uri, namespace_impl, table_id)
 
+    if ds.context.max_errored_blocks != 0:
+        raise ValueError(
+            "Column merges require a Dataset created with max_errored_blocks=0. "
+            "Ray can otherwise skip invalid input before coverage is checked."
+        )
+
     uri, storage_options = resolve_namespace_table(
         uri,
         storage_options,
@@ -1063,22 +1073,6 @@ def merge_columns_from(
         namespace_impl, namespace_properties, table_id
     )
 
-    ray_schema = ds.schema()
-    if "_rowaddr" not in ray_schema.names:
-        raise ValueError(
-            "Input Dataset must contain '_rowaddr' column. "
-            "Use read_lance(uri, with_metadata=True) to include it."
-        )
-
-    if "_fragid" not in ray_schema.names:
-        ds = ds.map_batches(
-            with_fragment_ids,  # type: ignore[arg-type]
-            batch_format="pyarrow",
-        )
-        ray_schema = ds.schema()
-
-    pa_schema = ray_schema.base_schema
-
     lance_ds = LanceDataset(
         uri=uri,
         storage_options=storage_options,
@@ -1089,13 +1083,26 @@ def merge_columns_from(
 
     original_columns = set(lance_ds.schema.names)
     metadata_columns = {"_rowaddr", "_fragid", "_rowid"}
-    new_columns = [
-        name
-        for name in pa_schema.names
-        if name not in original_columns and name not in metadata_columns
-    ]
-    if not new_columns:
-        raise ValueError("No new columns found in the input Dataset.")
+
+    def _prepare_merge(batch: pa.Table) -> Iterator[pa.Table]:
+        # A schema probe can execute a lazy transform again before the shuffle.
+        if "_rowaddr" not in batch.column_names:
+            raise ValueError(
+                "Input Dataset must contain '_rowaddr' column. "
+                "Use read_lance(uri, with_metadata=True) to include it."
+            )
+        new_columns = [
+            name
+            for name in batch.column_names
+            if name not in original_columns and name not in metadata_columns
+        ]
+        if not new_columns:
+            raise ValueError("No new columns found in the input Dataset.")
+        if "_fragid" not in batch.column_names:
+            batch = with_fragment_ids(batch)
+        yield batch.select(["_rowaddr", "_fragid", *new_columns])
+
+    ds = ds.map_batches(_prepare_merge, batch_format="pyarrow")  # type: ignore[arg-type]
 
     fragments_in_lance = {f.metadata.id for f in lance_ds.get_fragments()}
 
@@ -1106,7 +1113,6 @@ def merge_columns_from(
     _namespace_properties = namespace_properties
     _table_id = table_id
     _read_version = resolved_read_version
-    _new_columns = list(new_columns)
     _batch_size = batch_size
 
     _first_fragment = True
@@ -1129,7 +1135,7 @@ def merge_columns_from(
 
         order = pc.sort_indices(group, sort_keys=[("_rowaddr", "ascending")])
         sorted_group = group.take(order)
-        new_data = sorted_group.select(_new_columns).combine_chunks()
+        new_data = sorted_group.drop(["_rowaddr", "_fragid"]).combine_chunks()
 
         local_ns_kwargs = get_namespace_kwargs(
             _namespace_impl, _namespace_properties, _table_id
@@ -1142,7 +1148,7 @@ def merge_columns_from(
         )
         fragment = local_ds.get_fragment(frag_id)
         if fragment is None:
-            raise ValueError(f"Fragment {frag_id} not found in Lance dataset at {_uri}")
+            raise ValueError(f"_fragid {frag_id} not found in the target dataset")
 
         frag_row_count = fragment.metadata.num_rows
         new_data_schema = new_data.schema
@@ -1202,8 +1208,6 @@ def merge_columns_from(
     )
 
     rows = result_ds.take_all()
-    if not rows:
-        raise ValueError("No fragments were processed")
 
     commit_messages = []
     new_schema = None
@@ -1211,10 +1215,7 @@ def merge_columns_from(
     for row in rows:
         frag_id = int(row["frag_id"])
         if frag_id not in fragments_in_lance:
-            raise ValueError(
-                f"_fragid {frag_id} from input Dataset is not present in the "
-                f"Lance dataset at {uri}"
-            )
+            raise ValueError(f"_fragid {frag_id} not found in the target dataset")
         if frag_id in seen_frag_ids:
             raise ValueError(
                 f"Duplicate _fragid {frag_id} encountered in map_groups output"
@@ -1231,6 +1232,9 @@ def merge_columns_from(
             elif new_schema != result_schema:
                 raise ValueError(f"Schema mismatch: {new_schema} vs {result_schema}")
 
+    if new_schema is None:
+        raise ValueError("No fragments were processed")
+
     if require_full_coverage:
         missing = fragments_in_lance - seen_frag_ids
         if missing:
@@ -1244,7 +1248,11 @@ def merge_columns_from(
         missing_frag_ids = sorted(fragments_in_lance - seen_frag_ids)
         if missing_frag_ids:
             new_data_arrow_schema = pa.schema(
-                [pa.field(name, pa_schema.field(name).type) for name in _new_columns]
+                [
+                    pa.field(field.name, field.type)
+                    for field in new_schema.to_pyarrow()
+                    if field.name not in original_columns
+                ]
             )
 
             def _null_udf(in_batch: pa.RecordBatch) -> pa.RecordBatch:
@@ -1277,13 +1285,8 @@ def merge_columns_from(
                     for fid in missing_frag_ids
                 ]
             )
-            for fragment_meta, result_schema in null_results:
+            for fragment_meta, _ in null_results:
                 commit_messages.append(fragment_meta)
-                if new_schema is None:
-                    new_schema = result_schema
-
-    if new_schema is None:
-        raise ValueError("No fragments were processed")
 
     op = LanceOperation.Merge(commit_messages, new_schema)
     _commit_with_retry(
