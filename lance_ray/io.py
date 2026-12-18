@@ -3,6 +3,7 @@ I/O operations for Lance-Ray integration.
 """
 
 import pickle
+import warnings
 from collections.abc import Callable, Iterator
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
@@ -110,7 +111,13 @@ def read_lance(
         dataset_options: Additional options to configure the `LanceDataset` instance.
             This can include options like `version`, `block_size`, etc. For more
             information, see `Lance API doc <https://lancedb.github.io/lance-python-doc/all-modules.html#lance.LanceDataset>`_.
-        fragment_ids: The fragment IDs to read. If provided, only the fragments with the given IDs will be read.
+        fragment_ids: The fragment IDs to read. A nonempty list reads only the
+            fragments with the given IDs, and an ID that matches no fragment
+            selects nothing. Omit this argument or pass ``None`` to read all
+            fragments; that behavior is the same in current and future releases.
+            An empty list ``[]`` currently also reads all fragments and emits a
+            :class:`FutureWarning`, because a future release will treat it as an
+            empty selection that returns zero rows.
         namespace_impl: The namespace implementation type (e.g., "rest", "dir").
             Used together with namespace_properties and table_id.
         namespace_properties: Properties for connecting to the namespace.
@@ -133,6 +140,19 @@ def read_lance(
         A :class:`~ray.data.Dataset` producing records read from the Lance dataset.
     """  # noqa: E501
     validate_uri_or_namespace(uri, namespace_impl, table_id)
+
+    # Warn only for an explicit empty list. ``LanceDatasource`` also reads all
+    # fragments for other empty inputs, such as ``()`` or an empty generator,
+    # and those do not warn.
+    if isinstance(fragment_ids, list) and not fragment_ids:
+        warnings.warn(
+            "read_lance(fragment_ids=[]) currently reads all fragments. A future "
+            "release will treat an empty list as an empty selection and return "
+            "zero rows. To read all fragments in current and future releases, "
+            "omit fragment_ids or pass None.",
+            FutureWarning,
+            stacklevel=2,
+        )
 
     datasource = LanceDatasource(
         uri=uri,

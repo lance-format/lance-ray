@@ -11,6 +11,7 @@ read_lance(
     columns=None, 
     filter=None, 
     storage_options=None, 
+    fragment_ids=None,
     **kwargs)
 ```
 
@@ -21,6 +22,7 @@ Read a Lance dataset and return a Ray Dataset.
 - `uri`: The URI of the Lance dataset to read from (either uri OR namespace+table_id required)
 - `namespace`: LanceNamespace instance for metadata catalog integration (requires table_id)
 - `table_id`: Table identifier as list of strings (requires namespace)
+- `fragment_ids`: A nonempty list restricts the scan to matching fragments. Omit it or pass `None` to read all fragments. An empty list currently reads all fragments and emits a `FutureWarning`.
 - `columns`: Optional list of column names to read
 - `filter`: Optional filter expression to apply
 - `storage_options`: Optional storage configuration dictionary
@@ -32,3 +34,11 @@ Read a Lance dataset and return a Ray Dataset.
 
 **Returns:** Ray Dataset
 
+!!! warning "`fragment_ids=[]` will select zero rows"
+    `read_lance(fragment_ids=[])` currently reads every fragment and emits a
+    `FutureWarning`. A future release will treat an empty list as an empty
+    selection and return zero rows, as native Lance does for
+    `scanner(fragments=[])`. To read all fragments in current and future
+    releases, omit `fragment_ids` or pass `None`. Where a computed empty list
+    should mean "no fragments", skip the read until that release, because `[]`
+    still reads every fragment today.
