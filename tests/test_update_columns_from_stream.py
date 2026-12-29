@@ -37,7 +37,7 @@ def test_update_columns_multi_fragment_shuffled(tmp_path: Path) -> None:
         lr.read_lance(path, with_metadata=True)
         .sort("value", descending=True)
         .map_batches(
-            lambda batch: _table(
+            lambda batch: pa.table(
                 {
                     "_rowaddr": batch["_rowaddr"],
                     "id": pc.multiply(batch["id"], 10),
@@ -75,7 +75,7 @@ def test_update_columns_subset_preserves_other_columns(tmp_path: Path) -> None:
         lr.read_lance(path, with_metadata=True)
         .select_columns(["_rowaddr", "value"])
         .map_batches(
-            lambda batch: _table(
+            lambda batch: pa.table(
                 {
                     "_rowaddr": batch["_rowaddr"],
                     "value": pc.multiply(batch["value"], 5),
@@ -117,7 +117,7 @@ def test_commit_operation_rewrite_columns_and_offsets(
 
     monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(capture_commit))
     ds = lr.read_lance(path, with_metadata=True).map_batches(
-        lambda batch: _table(
+        lambda batch: pa.table(
             {
                 "_rowaddr": batch["_rowaddr"],
                 "value": pc.multiply(batch["value"], 10),
@@ -165,7 +165,7 @@ def test_stable_row_ids_updated_version_metadata(tmp_path: Path) -> None:
         before_updated.append(metadata.last_updated_at_version_meta.json())
     before_rows = before.to_table(with_row_id=True, with_row_address=True)
     ds = lr.read_lance(path, with_metadata=True).map_batches(
-        lambda batch: _table(
+        lambda batch: pa.table(
             {
                 "_rowaddr": batch["_rowaddr"],
                 "value": pc.multiply(batch["value"], 10),
@@ -208,7 +208,7 @@ def test_single_pipeline_execution(tmp_path: Path) -> None:
     def counted_rewrite(batch: Any) -> pa.Table:
         with open(log_path, "a", encoding="utf-8") as log:
             log.write(f"{batch.num_rows}\n")
-        return _table(
+        return pa.table(
             {
                 "_rowaddr": batch["_rowaddr"],
                 "value": pc.multiply(batch["value"], 10),
@@ -484,7 +484,7 @@ def test_rejects_invalid_schema_inputs(
             )
         elif case == "wrong_rowaddr_type_lazy":
             ds = lr.read_lance(path, with_metadata=True).map_batches(
-                lambda batch: _table(
+                lambda batch: pa.table(
                     {
                         "_rowaddr": pc.cast(batch["_rowaddr"], pa.int64()),
                         "value": batch["value"],
@@ -494,12 +494,12 @@ def test_rejects_invalid_schema_inputs(
             )
         elif case == "no_columns_lazy":
             ds = lr.read_lance(path, with_metadata=True).map_batches(
-                lambda batch: _table({"_rowaddr": batch["_rowaddr"]}),
+                lambda batch: pa.table({"_rowaddr": batch["_rowaddr"]}),
                 batch_format="pyarrow",
             )
         elif case == "unknown_column_lazy":
             ds = lr.read_lance(path, with_metadata=True).map_batches(
-                lambda batch: _table(
+                lambda batch: pa.table(
                     {
                         "_rowaddr": batch["_rowaddr"],
                         "bogus": batch["value"],
@@ -605,7 +605,7 @@ def test_read_version_conflict_no_retry(
     path = str(tmp_path / "table.lance")
     lance.write_dataset(_table({"id": [1, 2, 3], "value": [10, 20, 30]}), path)
     ds = lr.read_lance(path, with_metadata=True).map_batches(
-        lambda batch: _table(
+        lambda batch: pa.table(
             {
                 "_rowaddr": batch["_rowaddr"],
                 "value": pc.multiply(batch["value"], 10),
@@ -656,7 +656,7 @@ def test_namespace_only_update_and_validation_errors(tmp_path: Path) -> None:
         table_id=table_id,
         with_metadata=True,
     ).map_batches(
-        lambda batch: _table(
+        lambda batch: pa.table(
             {
                 "_rowaddr": batch["_rowaddr"],
                 "value": pc.multiply(batch["value"], 2),
@@ -687,7 +687,7 @@ def test_namespace_only_update_and_validation_errors(tmp_path: Path) -> None:
     path = str(tmp_path / "validation.lance")
     lance.write_dataset(data, path)
     ds_path = lr.read_lance(path, with_metadata=True).map_batches(
-        lambda batch: _table(
+        lambda batch: pa.table(
             {
                 "_rowaddr": batch["_rowaddr"],
                 "value": pc.multiply(batch["value"], 2),
@@ -740,7 +740,7 @@ def test_read_version_tag_uses_resolved_uri(tmp_path: Path) -> None:
     )
     main.tags.create("selected", ("feature", main.version))
     ds = lr.read_lance(branch.uri, with_metadata=True).map_batches(
-        lambda batch: _table(
+        lambda batch: pa.table(
             {
                 "_rowaddr": batch["_rowaddr"],
                 "value": pc.multiply(batch["value"], 10),
