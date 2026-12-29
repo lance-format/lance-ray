@@ -1364,6 +1364,10 @@ def update_columns_from_stream(
     by batch (PyLance retains an alignment bitmap of the live row offsets).
     The driver collects only per-fragment commit metadata and commits once.
 
+    Ray Data materializes one whole sorted fragment per task, so peak worker
+    memory scales with the largest fragment rather than ``batch_size``;
+    compacting into smaller fragments bounds it.
+
     The input Ray Dataset **must** contain ``_rowaddr`` (``UInt64``). Every
     column except ``_rowaddr``, ``_fragid`` and ``_rowid`` is rewritten and
     must already exist in the target schema. Every live row of every live
@@ -1605,9 +1609,7 @@ def _update_columns_from_stream(
     boundaries: list[int | float] = [frag_id << 32 for frag_id in live_fragment_ids]
     sorted_ds = ds.sort("_rowaddr", boundaries=boundaries)
 
-    map_batches_kwargs: dict[str, Any] = {}
-    if ray_remote_args:
-        map_batches_kwargs["ray_remote_args"] = ray_remote_args
+    map_batches_kwargs: dict[str, Any] = dict(ray_remote_args or {})
     updated_ds = sorted_ds.map_batches(
         _update_fragment_block,  # type: ignore[arg-type]
         batch_size=None,

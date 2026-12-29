@@ -146,6 +146,130 @@ def test_commit_operation_rewrite_columns_and_offsets(
     assert updated.to_table()["value"].to_pylist() == [100, 200, 300, 400]
 
 
+def test_ray_remote_args_forwarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(tmp_path / "table.lance")
+    lance.write_dataset(
+        _table({"id": [1, 2, 3, 4], "value": [10, 20, 30, 40]}),
+        path,
+        max_rows_per_file=2,
+    )
+    ds = lr.read_lance(path, with_metadata=True).map_batches(
+        lambda batch: pa.table(
+            {
+                "_rowaddr": batch["_rowaddr"],
+                "value": pc.multiply(batch["value"], 10),
+            }
+        ),
+        batch_format="pyarrow",
+    )
+    captured: list[dict[str, Any]] = []
+    original_map_batches = Dataset.map_batches
+
+    def capture_map_batches(self: Dataset, *args: Any, **kwargs: Any) -> Any:
+        captured.append(kwargs)
+        return original_map_batches(self, *args, **kwargs)
+
+    monkeypatch.setattr(Dataset, "map_batches", capture_map_batches)
+
+    lr.update_columns_from_stream(path, ds, ray_remote_args={"num_cpus": 1})
+
+    update_calls = [
+        kwargs for kwargs in captured if kwargs.get("batch_size", "missing") is None
+    ]
+    assert len(update_calls) == 1
+    assert update_calls[0]["batch_format"] == "pyarrow"
+    assert update_calls[0]["num_cpus"] == 1
+    assert "ray_remote_args" not in update_calls[0]
+    assert lance.dataset(path).to_table()["value"].to_pylist() == [
+        100,
+        200,
+        300,
+        400,
+    ]
+
+
+def test_deleted_rows_and_noncontiguous_live_fragments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(tmp_path / "table.lance")
+    lance.write_dataset(
+        _table({"id": [0, 1], "value": [10, 20]}),
+        path,
+        enable_stable_row_ids=True,
+    )
+    lance.write_dataset(
+        _table({"id": [2, 3, 4], "value": [30, 40, 50]}), path, mode="append"
+    )
+    lance.write_dataset(_table({"id": [5], "value": [60]}), path, mode="append")
+    lance.dataset(path).delete("id = 1")
+    lance.dataset(path).delete("id IN (2, 3, 4)")
+
+    before = lance.dataset(path)
+    assert [fragment.metadata.id for fragment in before.get_fragments()] == [0, 2]
+    assert [fragment.count_rows() for fragment in before.get_fragments()] == [1, 1]
+    before_rows = before.to_table(with_row_id=True, with_row_address=True)
+    before_updated_meta = {
+        fragment.metadata.id: (
+            fragment.metadata.last_updated_at_version_meta.json()
+            if fragment.metadata.last_updated_at_version_meta
+            else None
+        )
+        for fragment in before.get_fragments()
+    }
+
+    captured: dict[str, Any] = {}
+    original_commit = lance.LanceDataset.commit
+
+    def capture_commit(*args: Any, **kwargs: Any) -> Any:
+        captured["operation"] = args[1]
+        captured["read_version"] = kwargs.get("read_version")
+        return original_commit(*args, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(capture_commit))
+    ds = (
+        lr.read_lance(path, with_metadata=True)
+        .sort("id", descending=True)
+        .map_batches(
+            lambda batch: pa.table(
+                {
+                    "_rowaddr": batch["_rowaddr"],
+                    "value": pc.add(batch["value"], 1000),
+                }
+            ),
+            batch_format="pyarrow",
+        )
+    )
+
+    lr.update_columns_from_stream(path, ds, batch_size=1)
+
+    op = captured["operation"]
+    assert captured["read_version"] == before.version
+    assert sorted(op.updated_fragment_offsets) == [0, 2]
+    assert [fragment.id for fragment in op.updated_fragments] == [0, 2]
+    assert all(len(value) > 0 for value in op.updated_fragment_offsets.values())
+
+    after = lance.dataset(path)
+    assert after.version == before.version + 1
+    after_rows = after.to_table(with_row_id=True, with_row_address=True)
+    assert after_rows["id"].to_pylist() == [0, 5]
+    assert after_rows["value"].to_pylist() == [1010, 1060]
+    assert after_rows["_rowid"].to_pylist() == before_rows["_rowid"].to_pylist()
+    assert after_rows["_rowaddr"].to_pylist() == before_rows["_rowaddr"].to_pylist()
+    after_updated_meta = {
+        fragment.metadata.id: (
+            fragment.metadata.last_updated_at_version_meta.json()
+            if fragment.metadata.last_updated_at_version_meta
+            else None
+        )
+        for fragment in after.get_fragments()
+    }
+    assert set(after_updated_meta) == {0, 2}
+    for frag_id in (0, 2):
+        assert after_updated_meta[frag_id] != before_updated_meta[frag_id]
+
+
 def test_stable_row_ids_updated_version_metadata(tmp_path: Path) -> None:
     path = str(tmp_path / "table.lance")
     lance.write_dataset(

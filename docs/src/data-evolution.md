@@ -82,7 +82,10 @@ out of order. Every column besides `_rowaddr`, `_fragid` and `_rowid` is
 rewritten and must already exist in the target schema. Each task handles one
 fragment block and streams it to the primitive as a `RecordBatchReader` in
 `batch_size` batches, so the rewritten column data is consumed batch by batch
-(PyLance retains an alignment bitmap of the live row offsets). The driver
+(PyLance retains an alignment bitmap of the live row offsets). Ray Data
+materializes one whole sorted fragment per task, so peak worker memory scales
+with the largest fragment rather than `batch_size`; compacting into smaller
+fragments bounds it. The driver
 commits the rewritten fragments in one transaction with
 `update_mode="rewrite_columns"` and the rewritten row offsets, so data
 overlays do not override the new values and stable row IDs advance
