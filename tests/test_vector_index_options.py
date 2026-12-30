@@ -801,6 +801,16 @@ def test_fragment_handlers_pass_block_size_to_dataset_load(
         train=True,
         block_size=4096,
     )
+    segment_handler = index_mod._handle_scalar_segment_index(
+        dataset_uri="memory://fake",
+        read_version=9,
+        column="value",
+        index_type="BTREE",
+        name="value_idx",
+        replace=False,
+        train=True,
+        block_size=2048,
+    )
     vector_handler = index_mod._handle_vector_fragment_index(
         dataset_uri="memory://fake",
         read_version=8,
@@ -819,8 +829,9 @@ def test_fragment_handlers_pass_block_size_to_dataset_load(
 
     assert scalar_handler([0])["status"] == "success"
     assert vector_handler([0])["status"] == "success"
-    assert [load["block_size"] for load in captured["loads"]] == [4096, 8192]
-    assert [load["version"] for load in captured["loads"]] == [7, 8]
+    assert segment_handler([0])["status"] == "success"
+    assert [load["block_size"] for load in captured["loads"]] == [4096, 8192, 2048]
+    assert [load["version"] for load in captured["loads"]] == [7, 8, 9]
 
 
 def test_vector_fragment_handler_resolves_shared_artifact_refs(

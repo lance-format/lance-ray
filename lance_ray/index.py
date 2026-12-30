@@ -11,6 +11,7 @@ import uuid
 from bisect import bisect_left
 from collections import deque
 from collections.abc import Callable
+from copy import copy
 from heapq import heappop, heappush
 from itertools import accumulate
 from typing import Any, Literal, Optional, TypeAlias, cast, get_args
@@ -25,11 +26,14 @@ from lance.indices import IndicesBuilder
 from packaging import version
 from ray.exceptions import ActorUnavailableError
 
+from ._namespace_table import (
+    NamedTableSnapshot,
+    index_publication,
+    open_named_table_for_workers,
+)
 from .field_path import resolve_arrow_field_path, resolve_dataset_field_path
 from .utils import (
     get_namespace_kwargs,
-    has_namespace_params,
-    resolve_namespace_table,
     validate_uri_or_namespace,
     with_resolved_uri,
 )
@@ -63,6 +67,76 @@ def _dataset_load_kwargs(
     if block_size is not None:
         kwargs["block_size"] = block_size
     return kwargs
+
+
+def _open_index_dataset(
+    uri: str | LanceDataset | None,
+    storage_options: dict[str, str] | None,
+    namespace_impl: str | None,
+    namespace_properties: dict[str, str] | None,
+    table_id: list[str] | None,
+    block_size: int | None,
+) -> tuple[LanceDataset, dict[str, str], NamedTableSnapshot | None]:
+    if uri is None:
+        dataset, snapshot = open_named_table_for_workers(
+            storage_options,
+            block_size,
+            namespace_impl,
+            namespace_properties,
+            table_id,
+        )
+        return dataset, dataset._storage_options or {}, snapshot
+    if isinstance(uri, str):
+        dataset = LanceDataset(
+            uri, **_dataset_load_kwargs(storage_options or {}, {}, block_size)
+        )
+        return dataset, storage_options or {}, None
+    dataset = with_resolved_uri(uri)
+    return (
+        dataset,
+        storage_options or getattr(dataset, "_storage_options", None) or {},
+        None,
+    )
+
+
+def _open_segment_dataset(
+    target: str | NamedTableSnapshot,
+    read_version: int,
+    storage_options: dict[str, str] | None,
+    block_size: int | None,
+    namespace_impl: str | None,
+    namespace_properties: dict[str, str] | None,
+    table_id: list[str] | None,
+) -> LanceDataset:
+    if isinstance(target, NamedTableSnapshot):
+        return target.open()
+    namespace_kwargs = get_namespace_kwargs(
+        namespace_impl, namespace_properties, table_id
+    )
+    return LanceDataset(
+        target,
+        version=read_version,
+        **_dataset_load_kwargs(storage_options, namespace_kwargs, block_size),
+    )
+
+
+def _validate_type_replacement(
+    dataset: LanceDataset, name: str, segments: list[Index]
+) -> None:
+    existing = next((i for i in dataset.describe_indices() if i.name == name), None)
+    details = segments[0].index_details
+    if existing is None or details is None or existing.type_url == details[0]:
+        return
+    if dataset.latest_version == dataset.version:
+        return
+    head = copy(dataset)
+    head.checkout_latest()
+    # Changing an index family requires coverage of all current data fragments.
+    planned = {f.fragment_id: f.metadata for f in dataset.get_fragments()}
+    if any(planned.get(f.fragment_id) != f.metadata for f in head.get_fragments()):
+        raise ValueError(
+            f"Changing index {name!r} would risk partial fragment coverage. Rebuild on the latest version."
+        )
 
 
 def _index_exists(dataset: LanceDataset, name: str) -> bool:
@@ -384,7 +458,7 @@ def _scalar_index_type_name(index_type: str | IndexConfig) -> str | None:
 
 
 def _handle_scalar_segment_index(
-    dataset_uri: str,
+    dataset_uri: str | NamedTableSnapshot,
     read_version: int,
     column: str,
     index_type: _ScalarIndexType | IndexConfig,
@@ -409,13 +483,14 @@ def _handle_scalar_segment_index(
                 if fragment_id < 0 or fragment_id > 0xFFFFFFFF:
                     raise ValueError(f"Invalid fragment_id: {fragment_id}")
 
-            namespace_kwargs = get_namespace_kwargs(
-                namespace_impl, namespace_properties, table_id
-            )
-            dataset = LanceDataset(
+            dataset = _open_segment_dataset(
                 dataset_uri,
-                version=read_version,
-                **_dataset_load_kwargs(storage_options, namespace_kwargs, block_size),
+                read_version,
+                storage_options,
+                block_size,
+                namespace_impl,
+                namespace_properties,
+                table_id,
             )
 
             available_fragments = {f.fragment_id for f in dataset.get_fragments()}
@@ -692,27 +767,15 @@ def create_scalar_index(
     # Note: Ray initialization is now handled by the Pool, following the pattern from io.py
     # This removes the need for explicit ray.init() calls
 
-    if isinstance(uri, str | type(None)):
-        # Resolve URI and get storage options from namespace if provided.
-        dataset_uri, merged_storage_options = resolve_namespace_table(
-            uri, storage_options, namespace_impl, namespace_properties, table_id
-        )
-        namespace_kwargs = get_namespace_kwargs(
-            namespace_impl, namespace_properties, table_id
-        )
-        dataset = LanceDataset(
-            dataset_uri,
-            **_dataset_load_kwargs(
-                merged_storage_options, namespace_kwargs, block_size
-            ),
-        )
-    else:
-        dataset = with_resolved_uri(uri)
-        dataset_uri = dataset.uri
-        merged_storage_options = (
-            storage_options or getattr(dataset, "_storage_options", None) or {}
-        )
-        namespace_kwargs = {}
+    dataset, merged_storage_options, snapshot = _open_index_dataset(
+        uri, storage_options, namespace_impl, namespace_properties, table_id, block_size
+    )
+    dataset_uri = uri if isinstance(uri, str) else dataset.uri
+    namespace_kwargs = (
+        get_namespace_kwargs(namespace_impl, namespace_properties, table_id)
+        if uri is None
+        else {}
+    )
 
     try:
         resolved_column = resolve_dataset_field_path(dataset, column)
@@ -772,6 +835,11 @@ def create_scalar_index(
         _scalar_index_type_name(index_type) in _SCALAR_SEGMENT_INDEX_TYPES
     )
 
+    if snapshot is not None and not use_segment_workflow:
+        raise ValueError(
+            "Distributed indexing on this table requires a native segment index type"
+        )
+
     if name is None:
         name = f"{column}_idx"
 
@@ -826,7 +894,7 @@ def create_scalar_index(
     def create_fragment_handler() -> Any:
         if use_segment_workflow:
             return _handle_scalar_segment_index(
-                dataset_uri=dataset_uri,
+                dataset_uri=snapshot if snapshot else dataset_uri,
                 read_version=read_version,
                 column=column,
                 index_type=index_type,
@@ -879,11 +947,14 @@ def create_scalar_index(
         error_messages = [r["error"] for r in failed_results]
         raise RuntimeError(f"Index building failed: {'; '.join(error_messages)}")
 
-    dataset = LanceDataset(
-        dataset_uri,
-        version=read_version,
-        **_dataset_load_kwargs(merged_storage_options, namespace_kwargs, block_size),
-    )
+    if snapshot is None:
+        dataset = LanceDataset(
+            dataset_uri,
+            version=read_version,
+            **_dataset_load_kwargs(
+                merged_storage_options, namespace_kwargs, block_size
+            ),
+        )
 
     successful_results = [r for r in results if r["status"] == "success"]
     if not successful_results:
@@ -895,11 +966,15 @@ def create_scalar_index(
             name,
         )
 
-        updated_dataset = dataset.commit_existing_index_segments(
-            index_name=name,
-            column=column,
-            segments=[r["segment_index"] for r in successful_results],
-        )
+        segments = [r["segment_index"] for r in successful_results]
+        with index_publication(dataset, snapshot):
+            if snapshot is not None and replace:
+                _validate_type_replacement(dataset, name, segments)
+            updated_dataset = dataset.commit_existing_index_segments(
+                index_name=name,
+                column=column,
+                segments=segments,
+            )
 
         logger.info(
             "Successfully created distributed scalar segment index '%s'",
@@ -1297,7 +1372,7 @@ def _pin_lance_cpu_threads() -> None:
 
 
 def _handle_vector_fragment_index(
-    dataset_uri: str,
+    dataset_uri: str | NamedTableSnapshot,
     read_version: int,
     column: str,
     index_type: str,
@@ -1329,13 +1404,14 @@ def _handle_vector_fragment_index(
                 if fragment_id < 0 or fragment_id > 0xFFFFFFFF:
                     raise ValueError(f"Invalid fragment_id: {fragment_id}")
 
-            namespace_kwargs = get_namespace_kwargs(
-                namespace_impl, namespace_properties, table_id
-            )
-            dataset = LanceDataset(
+            dataset = _open_segment_dataset(
                 dataset_uri,
-                version=read_version,
-                **_dataset_load_kwargs(storage_options, namespace_kwargs, block_size),
+                read_version,
+                storage_options,
+                block_size,
+                namespace_impl,
+                namespace_properties,
+                table_id,
             )
             available_fragments = {f.fragment_id for f in dataset.get_fragments()}
             invalid_fragments = set(fragment_ids) - available_fragments
@@ -1399,7 +1475,7 @@ def _handle_vector_fragment_index(
 
 
 def _train_vector_index_models(
-    dataset: LanceDataset,
+    dataset: LanceDataset | NamedTableSnapshot,
     *,
     column: str,
     index_type_name: str,
@@ -1418,6 +1494,8 @@ def _train_vector_index_models(
     a ``LanceDataset`` pickles with its version and manifest, so the task sees
     exactly the data the build was planned on.
     """
+    if isinstance(dataset, NamedTableSnapshot):
+        dataset = dataset.open()
     max_iters = build_kwargs.get("max_iters")
     num_bits = build_kwargs.get("num_bits")
     rabitq_model = build_kwargs.get("rabitq_model")
@@ -1591,37 +1669,17 @@ def create_index(
     index_id = str(uuid.uuid4())
     logger.info("Starting distributed vector index build with ID: %s", index_id)
 
-    merged_storage_options: dict[str, Any] = {}
-    if storage_options:
-        merged_storage_options.update(storage_options)
-
     if isinstance(uri, str | type(None)):
-        # URI or namespace mode
         validate_uri_or_namespace(uri, namespace_impl, table_id)
-
-        # Resolve URI and storage options from namespace if provided
-        uri, merged_storage_options = resolve_namespace_table(
-            uri, storage_options, namespace_impl, namespace_properties, table_id
-        )
-        dataset_uri = uri
-        namespace_kwargs = get_namespace_kwargs(
-            namespace_impl, namespace_properties, table_id
-        )
-        dataset_obj = LanceDataset(
-            dataset_uri,
-            **_dataset_load_kwargs(
-                merged_storage_options, namespace_kwargs, block_size
-            ),
-        )
-    else:
-        # LanceDataset object passed directly
-        dataset_obj = with_resolved_uri(uri)
-        dataset_uri = dataset_obj.uri
-        if not merged_storage_options:
-            merged_storage_options = (
-                getattr(dataset_obj, "_storage_options", None) or {}
-            )
-        namespace_kwargs = {}
+    dataset_obj, merged_storage_options, snapshot = _open_index_dataset(
+        uri, storage_options, namespace_impl, namespace_properties, table_id, block_size
+    )
+    dataset_uri = uri if isinstance(uri, str) else dataset_obj.uri
+    namespace_kwargs = (
+        get_namespace_kwargs(namespace_impl, namespace_properties, table_id)
+        if uri is None
+        else {}
+    )
 
     try:
         resolved_column = resolve_arrow_field_path(dataset_obj.schema, column)
@@ -1680,7 +1738,7 @@ def create_index(
         )
         train_fn: Any = _train_vector_index_models
         train_task = ray.remote(train_fn).options(**training_ray_remote_args)
-        phase1 = ray.get(train_task.remote(dataset_obj, **training_kwargs))
+        phase1 = ray.get(train_task.remote(snapshot or dataset_obj, **training_kwargs))
 
     ivf_centroids_artifact = phase1["ivf_centroids"]
     pq_codebook_artifact = phase1["pq_codebook"]
@@ -1718,7 +1776,7 @@ def create_index(
             )
         )
         return _handle_vector_fragment_index(
-            dataset_uri=dataset_uri,
+            dataset_uri=snapshot if snapshot else dataset_uri,
             read_version=read_version,
             column=column,
             index_type=index_type_name,
@@ -1753,11 +1811,14 @@ def create_index(
         error_messages = [r["error"] for r in failed_results if "error" in r]
         raise RuntimeError("Vector index building failed: " + "; ".join(error_messages))
 
-    dataset_obj = LanceDataset(
-        dataset_uri,
-        version=read_version,
-        **_dataset_load_kwargs(merged_storage_options, namespace_kwargs, block_size),
-    )
+    if snapshot is None:
+        dataset_obj = LanceDataset(
+            dataset_uri,
+            version=read_version,
+            **_dataset_load_kwargs(
+                merged_storage_options, namespace_kwargs, block_size
+            ),
+        )
 
     logger.info(
         "Phase 3: Building and committing index segments for vector index '%s'",
@@ -1768,11 +1829,15 @@ def create_index(
     if not successful_results:
         raise RuntimeError("No successful vector index creation results found")
 
-    updated_dataset = dataset_obj.commit_existing_index_segments(
-        index_name=name,
-        column=column,
-        segments=[r["segment_index"] for r in successful_results],
-    )
+    segments = [r["segment_index"] for r in successful_results]
+    with index_publication(dataset_obj, snapshot):
+        if snapshot is not None and replace:
+            _validate_type_replacement(dataset_obj, name, segments)
+        updated_dataset = dataset_obj.commit_existing_index_segments(
+            index_name=name,
+            column=column,
+            segments=segments,
+        )
 
     logger.info(
         "Successfully created distributed vector index '%s'",
@@ -1863,33 +1928,18 @@ def optimize_indices(
     )
     validate_uri_or_namespace(uri, namespace_impl, table_id)
 
-    resolve_from_namespace = uri is None and has_namespace_params(
-        namespace_impl, table_id
-    )
-    uri, merged_storage_options = resolve_namespace_table(
-        uri, storage_options, namespace_impl, namespace_properties, table_id
-    )
-    if resolve_from_namespace:
-        logger.info(
-            "Resolved dataset URI from namespace (table_id=%s): %s",
+    snapshot = None
+    if uri is None:
+        dataset, snapshot = open_named_table_for_workers(
+            storage_options,
+            None,
+            namespace_impl,
+            namespace_properties,
             table_id,
-            uri,
         )
-
-    namespace_kwargs = get_namespace_kwargs(
-        namespace_impl, namespace_properties, table_id
-    )
-
-    dataset = LanceDataset(
-        uri,
-        storage_options=merged_storage_options,
-        **namespace_kwargs,
-    )
-    logger.info(
-        "Loaded dataset: uri=%s, version=%s",
-        uri,
-        getattr(dataset, "version", "unknown"),
-    )
+    else:
+        dataset = lance.dataset(uri, storage_options=storage_options)
+    logger.info("Loaded dataset version %s", getattr(dataset, "version", "unknown"))
 
     if not hasattr(dataset, "optimize"):
         raise RuntimeError(
@@ -1915,7 +1965,11 @@ def optimize_indices(
         "Calling DatasetOptimizer.optimize_indices with: %s",
         {k: v for k, v in call_kw.items() if k != "storage_options"},
     )
-    optimizer.optimize_indices(**call_kw)
+    with index_publication(dataset, snapshot):
+        optimizer.optimize_indices(**call_kw)
+        # A no-op never reaches the namespace commit callback.
+        if snapshot is not None and dataset.version == snapshot.version:
+            snapshot.open()
     logger.info(
         "optimize_indices completed successfully for dataset uri=%s",
         uri,
