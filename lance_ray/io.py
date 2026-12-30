@@ -1524,6 +1524,16 @@ def _update_columns_from_stream(
     ray_remote_args: Optional[dict[str, Any]],
 ) -> None:
     resolved_version = lance_ds.version
+    # Workers only read a fragment and return its commit metadata; they must not
+    # resolve a managed version. With a branch tag, an integer version plus
+    # namespace_client_managed_versioning makes PyLance describe main's version
+    # and load its manifest under the branch URI, so the rewritten fragments
+    # reference main's data files and corrupt the branch on commit. Pass the
+    # driver's branch-aware manifest instead, as LanceDatasource does for reads.
+    try:
+        serialized_manifest = lance_ds._ds.serialized_manifest()
+    except AttributeError:
+        serialized_manifest = None
     namespace_kwargs = get_namespace_kwargs(
         namespace_impl, namespace_properties, table_id
     )
@@ -1601,11 +1611,17 @@ def _update_columns_from_stream(
         local_ns_kwargs = get_namespace_kwargs(
             namespace_impl, namespace_properties, table_id
         )
+        local_ds_kwargs: dict[str, Any] = {
+            "uri": uri,
+            "storage_options": storage_options,
+            "version": resolved_version,
+            "namespace_client_managed_versioning": False,
+        }
+        if serialized_manifest is not None:
+            local_ds_kwargs["serialized_manifest"] = serialized_manifest
+        # local_ns_kwargs is kept for credential refresh on file operations.
         local_ds = LanceDataset(
-            uri=uri,
-            storage_options=storage_options,
-            version=resolved_version,
-            namespace_client_managed_versioning=namespace_client_managed_versioning,
+            **local_ds_kwargs,
             **local_ns_kwargs,
             **base_store_params_kwargs,
         )

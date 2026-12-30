@@ -968,6 +968,68 @@ def test_namespace_managed_versioning(
     assert latest.to_table()["value"].to_pylist() == [20, 40, 60, 80]
 
 
+def test_managed_versioning_branch_tag(tmp_path: Path) -> None:
+    properties = {
+        "root": str(tmp_path / "namespace"),
+        "manifest_enabled": "true",
+        "table_version_tracking_enabled": "true",
+    }
+    namespace = ln.connect("dir", properties)
+    table_id = ["managed_branch_update"]
+    lance.write_dataset(
+        _table({"id": [1, 2, 3, 4], "value": [10, 20, 30, 40]}),
+        namespace_client=namespace,
+        table_id=table_id,
+        max_rows_per_file=2,
+    )
+    namespace.create_table_branch(
+        ln.CreateTableBranchRequest(id=table_id, name="feature")
+    )
+    namespace.create_table_tag(
+        ln.CreateTableTagRequest(
+            id=table_id, tag="selected", version=1, branch="feature"
+        )
+    )
+    ds = lr.read_lance(
+        namespace_impl="dir",
+        namespace_properties=properties,
+        table_id=table_id,
+        dataset_options={"version": "selected"},
+        with_metadata=True,
+    ).map_batches(
+        lambda batch: pa.table(
+            {"_rowaddr": batch["_rowaddr"], "value": pc.multiply(batch["value"], 10)}
+        ),
+        batch_format="pyarrow",
+    )
+
+    lr.update_columns_from_stream(
+        ds=ds,
+        namespace_impl="dir",
+        namespace_properties=properties,
+        table_id=table_id,
+        read_version="selected",
+    )
+
+    location = namespace.describe_table(ln.DescribeTableRequest(id=table_id)).location
+    assert location is not None
+    assert (
+        namespace.describe_table_version(
+            ln.DescribeTableVersionRequest(id=table_id, branch="feature")
+        ).version.version
+        == 2
+    )
+    branch = lance.LanceDataset(f"{location}/tree/feature")
+    assert sorted(branch.to_table().to_pylist(), key=lambda row: row["id"]) == [
+        {"id": 1, "value": 100},
+        {"id": 2, "value": 200},
+        {"id": 3, "value": 300},
+        {"id": 4, "value": 400},
+    ]
+    main = lance.LanceDataset(location)
+    assert main.to_table()["value"].to_pylist() == [10, 20, 30, 40]
+
+
 def test_rejects_inconsistent_rewrite_columns(tmp_path: Path) -> None:
     path = str(tmp_path / "table.lance")
     lance.write_dataset(
