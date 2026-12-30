@@ -62,3 +62,45 @@ fields read and `batch_size` to limit the number of rows per batch.
 - `concurrency`: Optional number of concurrent processes
 
 **Returns:** None
+
+## `update_columns_from_stream`
+
+Use `lance_ray.update_columns_from_stream` to rewrite existing columns of a
+Lance dataset from a Ray Dataset aligned by `_rowaddr`.
+
+```python
+import lance_ray
+
+ds = lance_ray.read_lance("events.lance", with_metadata=True)
+ds = ds.map_batches(rewrite_columns)  # keep _rowaddr and the columns to rewrite
+lance_ray.update_columns_from_stream("events.lance", ds)
+```
+
+The input Ray Dataset must contain `_rowaddr` (`UInt64`) and must cover every
+live fragment exactly once with every live row of that fragment; rows may be
+out of order. When Ray Data cannot report an Arrow type for `_rowaddr` (for
+example an unmapped pandas dtype), the type is validated on the converted
+PyArrow batch in each worker. Every column besides `_rowaddr`, `_fragid` and
+`_rowid` is rewritten and must already exist in the target schema. Each task
+handles one fragment block and streams it to the primitive as a
+`RecordBatchReader` in `batch_size` batches, so the rewritten column data is
+consumed batch by batch (PyLance retains an alignment bitmap of the live row
+offsets). Ray Data materializes one whole sorted fragment per task, so peak
+worker memory scales with the largest fragment rather than `batch_size`;
+compacting into smaller fragments bounds it. The driver commits the rewritten
+fragments in one transaction with `update_mode="rewrite_columns"` and the
+rewritten row offsets, so data overlays do not override the new values and
+stable row IDs advance `_row_last_updated_at_version`. The commit is attempted once against the
+pinned version: rows appended after that snapshot survive with their original
+values, while an overlapping write on the rewritten fragments can cause the
+commit to fail. Blob v2 columns must be supplied as logical blob columns
+(for example from `lance.blob_array`); plain binary columns from the default
+`blob_handling="all_binary"` read are rejected. The legacy file format is not
+supported. Pass `read_version` to pin the dataset version; a string is a tag
+name, and a tag that points at a branch commits to the resolved branch. For a
+namespace table, supply `namespace_impl`, `namespace_properties` and
+`table_id` in place of the URI; catalog-managed versioning reported by the
+namespace (`DescribeTableResponse.managed_versioning`) is honored. Pass
+`ray_remote_args` only for `ray.remote` options: each task consumes one whole
+fragment with `batch_size=None`, so `map_batches`-only options and
+`num_gpus > 0` are rejected.

@@ -4,6 +4,7 @@ from collections.abc import Iterable, Sequence
 from copy import copy
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from lance.dataset import LanceDataset
@@ -22,6 +23,17 @@ def with_resolved_uri(dataset: "LanceDataset") -> "LanceDataset":
     resolved = copy(dataset)
     resolved._uri = resolved._ds._reconfigure().uri
     return resolved
+
+
+def absolute_uri(uri: str) -> str:
+    """Make a local dataset URI absolute before passing it to remote workers."""
+    path = os.fspath(uri)
+    if urlsplit(path).scheme and not os.path.splitdrive(path)[0]:
+        return path
+    # Lance expands the current user's home in local paths.
+    if path == "~" or path.startswith(("~/", "~" + os.sep)):
+        path = os.path.expanduser(path)
+    return os.path.abspath(path)
 
 
 def normalize_initial_bases(
@@ -214,6 +226,45 @@ def get_or_create_namespace(
     return _get_cached_namespace(namespace_impl, namespace_properties_tuple)
 
 
+def resolve_namespace_table_details(
+    uri: Optional[str],
+    storage_options: Optional[dict[str, Any]],
+    namespace_impl: Optional[str],
+    namespace_properties: Optional[dict[str, str]],
+    table_id: Optional[list[str]],
+) -> tuple[str, dict[str, Any], bool]:
+    """Resolve a dataset location, storage options and managed-versioning flag.
+
+    The flag is ``DescribeTableResponse.managed_versioning`` from the Lance
+    namespace spec: when true, catalog table-version operations manage the
+    table's versions instead of Lance's native version management.
+    """
+    merged_storage_options = dict(storage_options or {})
+
+    if uri is not None:
+        return uri, merged_storage_options, False
+
+    if has_namespace_params(namespace_impl, table_id):
+        namespace = get_or_create_namespace(namespace_impl, namespace_properties)
+        if namespace is not None:
+            from lance_namespace import DescribeTableRequest
+
+            describe_response = namespace.describe_table(
+                DescribeTableRequest(id=table_id)
+            )
+            location = describe_response.location
+            if location is None:
+                raise ValueError("Namespace did not return a 'location' for the table")
+            if describe_response.storage_options:
+                merged_storage_options.update(describe_response.storage_options)
+            managed_versioning = (
+                getattr(describe_response, "managed_versioning", None) is True
+            )
+            return location, merged_storage_options, managed_versioning
+
+    raise ValueError("Must provide either 'uri' OR ('namespace_impl' + 'table_id').")
+
+
 def resolve_namespace_table(
     uri: Optional[str],
     storage_options: Optional[dict[str, Any]],
@@ -244,27 +295,10 @@ def resolve_namespace_table(
         ValueError: If neither ``uri`` nor a resolvable namespace location is
             available.
     """
-    merged_storage_options = dict(storage_options or {})
-
-    if uri is not None:
-        return uri, merged_storage_options
-
-    if has_namespace_params(namespace_impl, table_id):
-        namespace = get_or_create_namespace(namespace_impl, namespace_properties)
-        if namespace is not None:
-            from lance_namespace import DescribeTableRequest
-
-            describe_response = namespace.describe_table(
-                DescribeTableRequest(id=table_id)
-            )
-            location = describe_response.location
-            if location is None:
-                raise ValueError("Namespace did not return a 'location' for the table")
-            if describe_response.storage_options:
-                merged_storage_options.update(describe_response.storage_options)
-            return location, merged_storage_options
-
-    raise ValueError("Must provide either 'uri' OR ('namespace_impl' + 'table_id').")
+    resolved_uri, resolved_storage_options, _ = resolve_namespace_table_details(
+        uri, storage_options, namespace_impl, namespace_properties, table_id
+    )
+    return resolved_uri, resolved_storage_options
 
 
 def _create_storage_options_provider(
