@@ -83,16 +83,14 @@ example an unmapped pandas dtype), the type is validated on the converted
 PyArrow batch in each worker. Every column besides `_rowaddr`, `_fragid` and
 `_rowid` is rewritten and must already exist in the target schema. Each task
 handles one fragment block and streams it to the primitive as a
-`RecordBatchReader` in
-`batch_size` batches, so the rewritten column data is consumed batch by batch
-(PyLance retains an alignment bitmap of the live row offsets). Ray Data
-materializes one whole sorted fragment per task, so peak worker memory scales
-with the largest fragment rather than `batch_size`; compacting into smaller
-fragments bounds it. The driver
-commits the rewritten fragments in one transaction with
-`update_mode="rewrite_columns"` and the rewritten row offsets, so data
-overlays do not override the new values and stable row IDs advance
-`_row_last_updated_at_version`. The commit is attempted once against the
+`RecordBatchReader` in `batch_size` batches, so the rewritten column data is
+consumed batch by batch (PyLance retains an alignment bitmap of the live row
+offsets). Ray Data materializes one whole sorted fragment per task, so peak
+worker memory scales with the largest fragment rather than `batch_size`;
+compacting into smaller fragments bounds it. The driver commits the rewritten
+fragments in one transaction with `update_mode="rewrite_columns"` and the
+rewritten row offsets, so data overlays do not override the new values and
+stable row IDs advance `_row_last_updated_at_version`. The commit is attempted once against the
 pinned version: rows appended after that snapshot survive with their original
 values, while an overlapping write on the rewritten fragments can cause the
 commit to fail. Blob v2 columns must be supplied as logical blob columns

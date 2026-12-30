@@ -11,7 +11,6 @@ import lance
 import lance_namespace as ln
 import lance_ray as lr
 import numpy as np
-import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
@@ -22,6 +21,8 @@ from lance_ray.datasource import LanceDatasource, _read_fragments
 from lance_ray.io import _derive_fragid_from_rowaddr
 from ray.data import Dataset
 from ray.exceptions import RayTaskError
+
+import pandas as pd
 
 
 def _table(columns: dict[str, Any], schema: pa.Schema | None = None) -> pa.Table:
@@ -1248,8 +1249,9 @@ def test_accepts_pandas_object_uint64_rowaddr(tmp_path: Path) -> None:
     lance.write_dataset(
         _table({"id": [1, 2], "value": [10, 20]}), path, max_rows_per_file=1
     )
-    addresses = (
-        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist()
+    addresses = cast(
+        "list[int]",
+        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist(),
     )
     ds = _pandas_rowaddr_ds(_object_uint64_series(addresses), [100, 200])
     schema = ds.schema(fetch_if_missing=False)
@@ -1266,8 +1268,9 @@ def test_accepts_pandas_object_uint64_rowaddr(tmp_path: Path) -> None:
 def test_accepts_pandas_extension_uint64_rowaddr(tmp_path: Path, dtype: str) -> None:
     path = str(tmp_path / "table.lance")
     lance.write_dataset(_table({"id": [1, 2], "value": [10, 20]}), path)
-    addresses = (
-        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist()
+    addresses = cast(
+        "list[int]",
+        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist(),
     )
     if dtype == "UInt64":
         series = pd.Series(addresses, dtype="UInt64")
@@ -1289,8 +1292,9 @@ def test_accepts_unmapped_schema_types_entry(
 ) -> None:
     path = str(tmp_path / "table.lance")
     lance.write_dataset(_table({"id": [1, 2], "value": [10, 20]}), path)
-    addresses = (
-        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist()
+    addresses = cast(
+        "list[int]",
+        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist(),
     )
     ds = _pandas_rowaddr_ds(_object_uint64_series(addresses), [100, 200])
     monkeypatch.setattr(
@@ -1309,8 +1313,9 @@ def test_accepts_unmapped_schema_types_entry(
 def test_rejects_pandas_object_non_uint64_in_worker(tmp_path: Path) -> None:
     path = str(tmp_path / "table.lance")
     lance.write_dataset(_table({"id": [1, 2], "value": [10, 20]}), path)
-    addresses = (
-        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist()
+    addresses = cast(
+        "list[int]",
+        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist(),
     )
     ds = _pandas_rowaddr_ds(
         pd.Series([int(addr) for addr in addresses], dtype=object), [100, 200]
@@ -1340,8 +1345,9 @@ def test_pandas_known_schema_name_checks_still_apply(
 ) -> None:
     path = str(tmp_path / "table.lance")
     lance.write_dataset(_table({"id": [1, 2], "value": [10, 20]}), path)
-    addresses = (
-        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist()
+    addresses = cast(
+        "list[int]",
+        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist(),
     )
     columns: dict[str, Any] = {"_rowaddr": _object_uint64_series(addresses)}
     if case == "unknown_column":
