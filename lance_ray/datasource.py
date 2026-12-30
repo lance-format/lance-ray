@@ -390,9 +390,7 @@ def _read_fragments(
             rowaddr_col = table.column("_rowaddr")
             # Keep the shift unsigned: a plain Python int would box as int64
             # and cast _rowaddr's uint64 values to signed int64.
-            fragid_values = pc.shift_right(
-                rowaddr_col, pa.scalar(32, type=pa.uint64())
-            )
+            fragid_values = pc.shift_right(rowaddr_col, pa.scalar(32, type=pa.uint64()))
             table = table.append_column("_fragid", fragid_values)
 
         if not with_metadata:
