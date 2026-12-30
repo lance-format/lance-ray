@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import lance
+import lance_namespace as ln
 import lance_ray as lr
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -14,6 +16,7 @@ import pytest
 import ray
 from lance import blob_array, blob_field
 from lance.commit import CommitConflictError
+from lance_ray.datasource import LanceDatasource, _read_fragments
 from ray.data import Dataset
 from ray.exceptions import RayTaskError
 
@@ -128,7 +131,8 @@ def test_commit_operation_rewrite_columns_and_offsets(
 
     lr.update_columns_from_stream(path, ds)
 
-    assert captured["uri"] == path
+    assert isinstance(captured["uri"], lance.LanceDataset)
+    assert captured["uri"].uri == path
     assert captured["read_version"] == 1
     op = captured["operation"]
     assert isinstance(op, lance.LanceOperation.Update)
@@ -420,6 +424,7 @@ def test_rejects_null_rowaddr(tmp_path: Path) -> None:
         ("duplicate_rowaddr", "must supply every live row once"),
         ("deleted_rowaddr", "must supply every live row once"),
         ("foreign_fragment", "multiple fragments"),
+        ("unsigned_fragid", "multiple fragments"),
         ("foreign_fragment_only", "is not present in the target Lance dataset"),
     ],
 )
@@ -450,6 +455,9 @@ def test_rejects_invalid_row_coverage(tmp_path: Path, case: str, match: str) -> 
             values = [100, 200, 300, 400]
         elif case == "foreign_fragment":
             rowaddrs = [base[0], base[1], base[2], 5 << 32]
+            values = [100, 200, 300, 400]
+        elif case == "unsigned_fragid":
+            rowaddrs = [base[0], base[1], base[2], ((2**31) + 5) << 32]
             values = [100, 200, 300, 400]
         else:
             rowaddrs = [base[0], base[1], 5 << 32, (5 << 32) + 1]
@@ -886,4 +894,277 @@ def test_read_version_tag_uses_resolved_uri(tmp_path: Path) -> None:
     assert sorted(branch_after.to_table().to_pylist(), key=lambda row: row["id"]) == [
         {"id": 0, "value": 100},
         {"id": 1, "value": 200},
+    ]
+
+
+def test_namespace_managed_versioning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    properties = {
+        "root": str(tmp_path / "namespace"),
+        "manifest_enabled": "true",
+        "table_version_tracking_enabled": "true",
+    }
+    namespace = ln.connect("dir", properties)
+    table_id = ["managed_update"]
+    lance.write_dataset(
+        _table({"id": [1, 2, 3, 4], "value": [10, 20, 30, 40]}),
+        namespace_client=namespace,
+        table_id=table_id,
+        max_rows_per_file=2,
+    )
+    assert namespace.describe_table(
+        ln.DescribeTableRequest(id=table_id)
+    ).managed_versioning
+    before = namespace.list_table_versions(
+        ln.ListTableVersionsRequest(id=table_id)
+    ).versions
+
+    captured: dict[str, Any] = {}
+    original_commit = lance.LanceDataset.commit
+
+    def capture_commit(*args: Any, **kwargs: Any) -> Any:
+        captured["base_uri"] = args[0]
+        captured["managed_versioning"] = kwargs.get(
+            "namespace_client_managed_versioning"
+        )
+        return original_commit(*args, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(capture_commit))
+    ds = lr.read_lance(
+        namespace_impl="dir",
+        namespace_properties=properties,
+        table_id=table_id,
+        with_metadata=True,
+    ).map_batches(
+        lambda batch: pa.table(
+            {"_rowaddr": batch["_rowaddr"], "value": pc.multiply(batch["value"], 2)}
+        ),
+        batch_format="pyarrow",
+    )
+
+    lr.update_columns_from_stream(
+        ds=ds,
+        namespace_impl="dir",
+        namespace_properties=properties,
+        table_id=table_id,
+    )
+
+    assert captured["managed_versioning"] is True
+    assert isinstance(captured["base_uri"], lance.LanceDataset)
+    after = namespace.list_table_versions(
+        ln.ListTableVersionsRequest(id=table_id)
+    ).versions
+    assert len(after) == len(before) + 1
+    assert after[-1].version == before[-1].version + 1
+    location = namespace.describe_table(ln.DescribeTableRequest(id=table_id)).location
+    assert location is not None
+    latest = lance.LanceDataset(
+        location,
+        namespace_client=namespace,
+        table_id=table_id,
+        namespace_client_managed_versioning=True,
+    )
+    assert latest.to_table()["value"].to_pylist() == [20, 40, 60, 80]
+
+
+def test_rejects_inconsistent_rewrite_columns(tmp_path: Path) -> None:
+    path = str(tmp_path / "table.lance")
+    lance.write_dataset(
+        _table({"id": [1, 2, 3, 4], "value": [10, 20, 30, 40]}),
+        path,
+        max_rows_per_file=2,
+    )
+
+    def mixed_columns(batch: Any) -> pa.Table:
+        if batch["_fragid"][0].as_py() == 0:
+            return pa.table(
+                {
+                    "_rowaddr": batch["_rowaddr"],
+                    "value": pc.multiply(batch["value"], 10),
+                }
+            )
+        return pa.table(
+            {"_rowaddr": batch["_rowaddr"], "id": pc.multiply(batch["id"], 10)}
+        )
+
+    ds = lr.read_lance(path, with_metadata=True).map_batches(
+        mixed_columns, batch_format="pyarrow"
+    )
+    assert ds.schema(fetch_if_missing=False) is None
+
+    with pytest.raises(ValueError, match="same columns"):
+        lr.update_columns_from_stream(path, ds)
+
+    assert lance.dataset(path).version == 1
+    assert lance.dataset(path).to_table().to_pylist() == [
+        {"id": 1, "value": 10},
+        {"id": 2, "value": 20},
+        {"id": 3, "value": 30},
+        {"id": 4, "value": 40},
+    ]
+
+
+def test_old_ray_read_tasks_report_no_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(tmp_path / "table.lance")
+    lance.write_dataset(_table({"id": [1, 2]}), path, max_rows_per_file=1)
+    schemas: list[Any] = []
+
+    class OldBlockMetadata:
+        def __init__(
+            self,
+            *,
+            num_rows: Any,
+            schema: Any,
+            input_files: Any,
+            size_bytes: Any,
+            exec_stats: Any,
+        ) -> None:
+            schemas.append(schema)
+            self.num_rows = num_rows
+            self.schema = schema
+            self.input_files = input_files
+            self.size_bytes = size_bytes
+            self.exec_stats = exec_stats
+
+    monkeypatch.setattr(
+        "lance_ray.datasource.inspect",
+        SimpleNamespace(
+            signature=lambda _: SimpleNamespace(parameters={"schema": None})
+        ),
+    )
+    monkeypatch.setattr("lance_ray.datasource.BlockMetadata", OldBlockMetadata)
+
+    tasks = LanceDatasource(uri=path, with_metadata=True).get_read_tasks(2)
+    assert len(tasks) == 2
+    assert schemas == [None, None]
+
+
+def test_read_fragments_decodes_high_fragment_id() -> None:
+    high_rowaddr = ((2**31) + 5) << 32
+    batch = pa.record_batch(
+        [pa.array([high_rowaddr], type=pa.uint64())], names=["_rowaddr"]
+    )
+
+    class FakeScanner:
+        def to_reader(self) -> list[pa.RecordBatch]:
+            return [batch]
+
+    class FakeDataset:
+        schema = pa.schema([pa.field("id", pa.int64())])
+
+        def get_fragment(self, fragment_id: int) -> int:
+            return fragment_id
+
+        def scanner(self, **kwargs: Any) -> FakeScanner:
+            return FakeScanner()
+
+    tables = list(
+        _read_fragments([0], cast("Any", FakeDataset()), {}, with_metadata=True)
+    )
+    assert tables[0]["_fragid"].to_pylist() == [2**31 + 5]
+
+
+@pytest.mark.parametrize("location", ["relative", "home"])
+def test_relative_uri_uses_driver_location(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    driver = tmp_path / "driver"
+    driver.mkdir()
+    lance.write_dataset(
+        _table({"id": [1, 2], "value": [10, 20]}),
+        driver / "events.lance",
+        max_rows_per_file=1,
+    )
+    monkeypatch.chdir(driver)
+    if location == "home":
+        monkeypatch.setenv("HOME", str(driver))
+        uri = "~/events.lance"
+    else:
+        uri = "./events.lance"
+    captured: dict[str, Any] = {}
+
+    def capture(*args: Any, **kwargs: Any) -> None:
+        captured["uri"] = kwargs["uri"]
+
+    monkeypatch.setattr("lance_ray.io._update_columns_from_stream", capture)
+
+    lr.update_columns_from_stream(uri, lr.read_lance(uri, with_metadata=True))
+
+    assert captured["uri"] == str(driver / "events.lance")
+
+
+@pytest.mark.parametrize(
+    ("ray_remote_args", "match"),
+    [
+        ({"batch_size": 4}, "map_batches-only"),
+        ({"batch_format": "numpy"}, "map_batches-only"),
+        ({"compute": None}, "map_batches-only"),
+        ({"concurrency": 2}, "map_batches-only"),
+        ({"fn_args": ()}, "map_batches-only"),
+        ({"fn_kwargs": {}}, "map_batches-only"),
+        ({"num_gpus": 1}, "cannot request GPUs"),
+    ],
+)
+def test_rejects_invalid_ray_remote_args(
+    tmp_path: Path, ray_remote_args: dict[str, Any], match: str
+) -> None:
+    path = str(tmp_path / "table.lance")
+    lance.write_dataset(_table({"id": [1, 2]}), path)
+    ds = ray.data.from_arrow(_table({"id": [1, 2]}))
+
+    with pytest.raises(ValueError, match=match):
+        lr.update_columns_from_stream(path, ds, ray_remote_args=ray_remote_args)
+
+    assert lance.dataset(path).version == 1
+
+
+def test_rejects_bool_batch_size(tmp_path: Path) -> None:
+    path = str(tmp_path / "table.lance")
+    lance.write_dataset(_table({"id": [1, 2]}), path)
+    ds = ray.data.from_arrow(_table({"id": [1, 2]}))
+
+    with pytest.raises(ValueError, match="positive integer"):
+        lr.update_columns_from_stream(path, ds, batch_size=True)
+
+
+def test_concurrent_append_survives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(tmp_path / "table.lance")
+    lance.write_dataset(
+        _table({"id": [1, 2, 3, 4], "value": [10, 20, 30, 40]}),
+        path,
+        max_rows_per_file=2,
+    )
+    ds = lr.read_lance(path, with_metadata=True).map_batches(
+        lambda batch: pa.table(
+            {"_rowaddr": batch["_rowaddr"], "value": pc.multiply(batch["value"], 10)}
+        ),
+        batch_format="pyarrow",
+    )
+    original_commit = lance.LanceDataset.commit
+    commit_calls: list[Any] = []
+
+    def append_before_commit(*args: Any, **kwargs: Any) -> Any:
+        commit_calls.append(kwargs.get("read_version"))
+        if len(commit_calls) == 1:
+            lance.write_dataset(_table({"id": [9], "value": [90]}), path, mode="append")
+        return original_commit(*args, **kwargs)
+
+    monkeypatch.setattr(
+        lance.LanceDataset, "commit", staticmethod(append_before_commit)
+    )
+
+    lr.update_columns_from_stream(path, ds)
+
+    assert commit_calls == [1]
+    assert lance.dataset(path).to_table().to_pylist() == [
+        {"id": 1, "value": 100},
+        {"id": 2, "value": 200},
+        {"id": 3, "value": 300},
+        {"id": 4, "value": 400},
+        {"id": 9, "value": 90},
     ]

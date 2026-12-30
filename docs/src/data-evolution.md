@@ -89,11 +89,17 @@ fragments bounds it. The driver
 commits the rewritten fragments in one transaction with
 `update_mode="rewrite_columns"` and the rewritten row offsets, so data
 overlays do not override the new values and stable row IDs advance
-`_row_last_updated_at_version`. A concurrent write raises a commit conflict
-instead of retrying. Blob v2 columns must be supplied as logical blob columns
+`_row_last_updated_at_version`. The commit is attempted once against the
+pinned version: rows appended after that snapshot survive with their original
+values, while an overlapping write on the rewritten fragments can cause the
+commit to fail. Blob v2 columns must be supplied as logical blob columns
 (for example from `lance.blob_array`); plain binary columns from the default
 `blob_handling="all_binary"` read are rejected. The legacy file format is not
 supported. Pass `read_version` to pin the dataset version; a string is a tag
 name, and a tag that points at a branch commits to the resolved branch. For a
 namespace table, supply `namespace_impl`, `namespace_properties` and
-`table_id` in place of the URI.
+`table_id` in place of the URI; catalog-managed versioning reported by the
+namespace (`DescribeTableResponse.managed_versioning`) is honored. Pass
+`ray_remote_args` only for `ray.remote` options: each task consumes one whole
+fragment with `batch_size=None`, so `map_batches`-only options and `num_gpus`
+are rejected.

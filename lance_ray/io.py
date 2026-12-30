@@ -22,11 +22,13 @@ from .datasource import LanceDatasource
 from .fragment import prepare_fragment_write_options
 from .utils import (
     APPEND_URI_NAMESPACE_CONFLICT,
+    absolute_uri,
     get_namespace_kwargs,
     has_namespace_params,
     materialize_initial_bases,
     normalize_initial_bases,
     resolve_namespace_table,
+    resolve_namespace_table_details,
     validate_uri_or_namespace,
     with_resolved_uri,
 )
@@ -1327,6 +1329,43 @@ def _merge_columns_from(
 
 _UPDATE_METADATA_COLUMNS = {"_rowaddr", "_fragid", "_rowid"}
 
+# ``map_batches`` options that the whole-fragment task fixes internally. They
+# are not ``ray.remote`` options and would silently change the update contract.
+_UPDATE_RESERVED_MAP_BATCHES_ARGS = frozenset(
+    {
+        "batch_size",
+        "batch_format",
+        "compute",
+        "concurrency",
+        "fn_args",
+        "fn_constructor_args",
+        "fn_constructor_kwargs",
+        "fn_kwargs",
+        "ray_remote_args_fn",
+        "udf_modifying_row_count",
+        "zero_copy_batch",
+    }
+)
+
+
+def _validate_update_ray_remote_args(ray_remote_args: Optional[dict[str, Any]]) -> None:
+    if ray_remote_args is None:
+        return
+    if not isinstance(ray_remote_args, dict):
+        raise TypeError("'ray_remote_args' must be a dict.")
+    reserved = sorted(_UPDATE_RESERVED_MAP_BATCHES_ARGS.intersection(ray_remote_args))
+    if reserved:
+        raise ValueError(
+            "'ray_remote_args' contains map_batches-only options fixed by "
+            f"update_columns_from_stream: {reserved}"
+        )
+    num_gpus = ray_remote_args.get("num_gpus")
+    if num_gpus is not None and num_gpus > 0:
+        raise ValueError(
+            "'ray_remote_args' cannot request GPUs: whole-fragment tasks "
+            "require batch_size=None, which Ray does not allow with num_gpus>0"
+        )
+
 
 def _empty_fragment_update_result() -> pa.Table:
     return pa.table(
@@ -1377,8 +1416,10 @@ def update_columns_from_stream(
     The commit uses ``update_mode="rewrite_columns"`` and the rewritten row
     offsets, so a data overlay cannot override the new values and stable row
     IDs advance ``_row_last_updated_at_version``. The commit is attempted once
-    against the resolved dataset version; a concurrent write raises a commit
-    conflict instead of retrying with stale column data.
+    against the resolved dataset version: rows appended after that snapshot
+    survive with their original values, while an overlapping write on the
+    rewritten fragments raises a commit conflict instead of retrying with
+    stale column data.
 
     Blob v2 columns must be supplied as logical blob columns (for example from
     ``lance.blob_array``); plain binary columns are rejected. The legacy file
@@ -1401,6 +1442,10 @@ def update_columns_from_stream(
             version or a tag name. If None, uses the latest version. A tag that
             points at a branch commits to the resolved branch.
         ray_remote_args: kwargs passed to ``ray.remote`` for map_batches tasks.
+            ``map_batches``-only options (e.g. ``batch_size``, ``batch_format``,
+            ``fn_args``, ``compute``, ``concurrency``) and ``num_gpus > 0`` are
+            rejected: each task consumes one whole fragment with
+            ``batch_size=None``.
         storage_options: The storage options to use for the dataset.
         base_store_params: Runtime-only storage options keyed by registered
             base path URI.
@@ -1412,17 +1457,24 @@ def update_columns_from_stream(
     """
     if ds is None:
         raise ValueError("'ds' must be provided")
-    if not isinstance(batch_size, int) or batch_size <= 0:
+    if (
+        isinstance(batch_size, bool)
+        or not isinstance(batch_size, int)
+        or batch_size <= 0
+    ):
         raise ValueError("'batch_size' must be a positive integer.")
+    _validate_update_ray_remote_args(ray_remote_args)
 
     validate_uri_or_namespace(uri, namespace_impl, table_id)
 
-    resolved_uri, resolved_storage_options = resolve_namespace_table(
-        uri,
-        storage_options,
-        namespace_impl,
-        namespace_properties,
-        table_id,
+    resolved_uri, resolved_storage_options, managed_versioning = (
+        resolve_namespace_table_details(
+            uri,
+            storage_options,
+            namespace_impl,
+            namespace_properties,
+            table_id,
+        )
     )
     namespace_kwargs = get_namespace_kwargs(
         namespace_impl, namespace_properties, table_id
@@ -1435,6 +1487,7 @@ def update_columns_from_stream(
         uri=resolved_uri,
         storage_options=resolved_storage_options,
         version=read_version,
+        namespace_client_managed_versioning=managed_versioning,
         **namespace_kwargs,
         **base_store_params_kwargs,
     )
@@ -1444,12 +1497,13 @@ def update_columns_from_stream(
     _update_columns_from_stream(
         lance_ds,
         ds,
-        uri=lance_ds.uri,
+        uri=absolute_uri(lance_ds.uri),
         storage_options=resolved_storage_options,
         base_store_params=base_store_params,
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
+        namespace_client_managed_versioning=managed_versioning,
         batch_size=batch_size,
         ray_remote_args=ray_remote_args,
     )
@@ -1465,6 +1519,7 @@ def _update_columns_from_stream(
     namespace_impl: Optional[str],
     namespace_properties: Optional[dict[str, str]],
     table_id: Optional[list[str]],
+    namespace_client_managed_versioning: bool,
     batch_size: int,
     ray_remote_args: Optional[dict[str, Any]],
 ) -> None:
@@ -1533,10 +1588,7 @@ def _update_columns_from_stream(
                 "besides '_rowaddr'."
             )
 
-        frag_ids = cast(
-            "pa.ChunkedArray[Any]",
-            pc.shift_right(pc.cast(rowaddr, pa.uint64()), 32),
-        )
+        frag_ids = pc.shift_right(rowaddr, pa.scalar(32, type=pa.uint64()))
         minmax = pc.min_max(frag_ids)
         frag_id = int(minmax["min"].as_py())
         max_frag_id = int(minmax["max"].as_py())
@@ -1553,6 +1605,7 @@ def _update_columns_from_stream(
             uri=uri,
             storage_options=storage_options,
             version=resolved_version,
+            namespace_client_managed_versioning=namespace_client_managed_versioning,
             **local_ns_kwargs,
             **base_store_params_kwargs,
         )
@@ -1626,6 +1679,7 @@ def _update_columns_from_stream(
     updated_fragments: list[Any] = []
     updated_fragment_offsets: dict[int, bytes] = {}
     fields_modified: set[int] = set()
+    first_fields: Optional[frozenset[int]] = None
     for row in rows:
         frag_id = int(row["frag_id"])
         if frag_id not in expected_fragments:
@@ -1635,12 +1689,21 @@ def _update_columns_from_stream(
         if frag_id in seen_fragments:
             raise ValueError(f"Duplicate fragment {frag_id} in update results.")
         seen_fragments.add(frag_id)
+        fragment_fields = frozenset(
+            int(field_id) for field_id in pickle.loads(row["fields_modified"])
+        )
+        if first_fields is None:
+            first_fields = fragment_fields
+        elif fragment_fields != first_fields:
+            raise ValueError(
+                "All fragments must rewrite the same columns: fragment "
+                f"{frag_id} reported fields {sorted(fragment_fields)}, while "
+                f"another fragment reported {sorted(first_fields)}."
+            )
         fragment_meta = pickle.loads(row["fragment_meta"])
         updated_fragments.append(fragment_meta)
         updated_fragment_offsets[fragment_meta.id] = row["offsets"]
-        fields_modified.update(
-            int(field_id) for field_id in pickle.loads(row["fields_modified"])
-        )
+        fields_modified.update(fragment_fields)
 
     missing_fragments = expected_fragments - seen_fragments
     if missing_fragments:
@@ -1659,11 +1722,12 @@ def _update_columns_from_stream(
         updated_fragment_offsets=updated_fragment_offsets,
     )
     LanceDataset.commit(
-        uri,
+        lance_ds,
         op,
         read_version=resolved_version,
         storage_options=storage_options,
         max_retries=0,
+        namespace_client_managed_versioning=namespace_client_managed_versioning,
         **namespace_kwargs,
         **base_store_params_kwargs,
     )
