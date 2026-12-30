@@ -778,12 +778,7 @@ def add_columns(
 
 
 def _derive_fragid_from_rowaddr(batch: pa.Table) -> pa.Table:
-    # pyarrow-stubs has no overload for shifting an array by a plain Python
-    # int, and types the result as a scalar.
-    fragid = cast(
-        "pa.ChunkedArray[Any]",
-        pc.cast(pc.shift_right(batch.column("_rowaddr"), 32), pa.uint64()),
-    )
+    fragid = pc.shift_right(batch.column("_rowaddr"), pa.scalar(32, type=pa.uint64()))
     return batch.append_column("_fragid", fragid)
 
 
@@ -1407,10 +1402,13 @@ def update_columns_from_stream(
     memory scales with the largest fragment rather than ``batch_size``;
     compacting into smaller fragments bounds it.
 
-    The input Ray Dataset **must** contain ``_rowaddr`` (``UInt64``). Every
-    column except ``_rowaddr``, ``_fragid`` and ``_rowid`` is rewritten and
-    must already exist in the target schema. Every live row of every live
-    fragment must be supplied exactly once; rows may arrive out of order.
+    The input Ray Dataset **must** contain ``_rowaddr`` (``UInt64``). When Ray
+    Data cannot report an Arrow type for ``_rowaddr`` (for example an unmapped
+    pandas dtype), the type is validated on the converted PyArrow batch in each
+    worker. Every column except ``_rowaddr``, ``_fragid`` and ``_rowid`` is
+    rewritten and must already exist in the target schema. Every live row of
+    every live fragment must be supplied exactly once; rows may arrive out of
+    order.
     Partial fragments and subsets of fragments are rejected.
 
     The commit uses ``update_mode="rewrite_columns"`` and the rewritten row
@@ -1552,7 +1550,10 @@ def _update_columns_from_stream(
                 "Use read_lance(uri, with_metadata=True) to include it."
             )
         rowaddr_type = known_schema.types[names.index("_rowaddr")]
-        if rowaddr_type != pa.uint64():
+        # Ray Data cannot report an Arrow type for unmapped pandas dtypes (None
+        # or <class 'object'>). Only fast-fail on a concrete wrong Arrow type;
+        # otherwise the worker checks the converted PyArrow batch below.
+        if isinstance(rowaddr_type, pa.DataType) and rowaddr_type != pa.uint64():
             raise ValueError(f"'_rowaddr' must have type uint64, got {rowaddr_type}.")
         update_columns = [
             name for name in names if name not in _UPDATE_METADATA_COLUMNS

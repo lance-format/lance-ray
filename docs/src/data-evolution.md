@@ -78,9 +78,12 @@ lance_ray.update_columns_from_stream("events.lance", ds)
 
 The input Ray Dataset must contain `_rowaddr` (`UInt64`) and must cover every
 live fragment exactly once with every live row of that fragment; rows may be
-out of order. Every column besides `_rowaddr`, `_fragid` and `_rowid` is
-rewritten and must already exist in the target schema. Each task handles one
-fragment block and streams it to the primitive as a `RecordBatchReader` in
+out of order. When Ray Data cannot report an Arrow type for `_rowaddr` (for
+example an unmapped pandas dtype), the type is validated on the converted
+PyArrow batch in each worker. Every column besides `_rowaddr`, `_fragid` and
+`_rowid` is rewritten and must already exist in the target schema. Each task
+handles one fragment block and streams it to the primitive as a
+`RecordBatchReader` in
 `batch_size` batches, so the rewritten column data is consumed batch by batch
 (PyLance retains an alignment bitmap of the live row offsets). Ray Data
 materializes one whole sorted fragment per task, so peak worker memory scales
@@ -101,5 +104,5 @@ namespace table, supply `namespace_impl`, `namespace_properties` and
 `table_id` in place of the URI; catalog-managed versioning reported by the
 namespace (`DescribeTableResponse.managed_versioning`) is honored. Pass
 `ray_remote_args` only for `ray.remote` options: each task consumes one whole
-fragment with `batch_size=None`, so `map_batches`-only options and `num_gpus`
-are rejected.
+fragment with `batch_size=None`, so `map_batches`-only options and
+`num_gpus > 0` are rejected.

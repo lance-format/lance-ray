@@ -10,6 +10,8 @@ from typing import Any, cast
 import lance
 import lance_namespace as ln
 import lance_ray as lr
+import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
@@ -17,6 +19,7 @@ import ray
 from lance import blob_array, blob_field
 from lance.commit import CommitConflictError
 from lance_ray.datasource import LanceDatasource, _read_fragments
+from lance_ray.io import _derive_fragid_from_rowaddr
 from ray.data import Dataset
 from ray.exceptions import RayTaskError
 
@@ -1230,3 +1233,134 @@ def test_concurrent_append_survives(
         {"id": 4, "value": 400},
         {"id": 9, "value": 90},
     ]
+
+
+def _pandas_rowaddr_ds(rowaddr: Any, values: list[int]) -> Dataset:
+    return ray.data.from_pandas(pd.DataFrame({"_rowaddr": rowaddr, "value": values}))
+
+
+def _object_uint64_series(addresses: list[int]) -> Any:
+    return pd.Series([np.uint64(addr) for addr in addresses], dtype=object)
+
+
+def test_accepts_pandas_object_uint64_rowaddr(tmp_path: Path) -> None:
+    path = str(tmp_path / "table.lance")
+    lance.write_dataset(
+        _table({"id": [1, 2], "value": [10, 20]}), path, max_rows_per_file=1
+    )
+    addresses = (
+        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist()
+    )
+    ds = _pandas_rowaddr_ds(_object_uint64_series(addresses), [100, 200])
+    schema = ds.schema(fetch_if_missing=False)
+    assert schema is not None
+    assert schema.types[schema.names.index("_rowaddr")] is object
+
+    lr.update_columns_from_stream(path, ds)
+
+    assert lance.dataset(path).version == 2
+    assert lance.dataset(path).to_table()["value"].to_pylist() == [100, 200]
+
+
+@pytest.mark.parametrize("dtype", ["UInt64", "arrow"])
+def test_accepts_pandas_extension_uint64_rowaddr(tmp_path: Path, dtype: str) -> None:
+    path = str(tmp_path / "table.lance")
+    lance.write_dataset(_table({"id": [1, 2], "value": [10, 20]}), path)
+    addresses = (
+        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist()
+    )
+    if dtype == "UInt64":
+        series = pd.Series(addresses, dtype="UInt64")
+    else:
+        series = pd.Series(addresses, dtype=pd.ArrowDtype(pa.uint64()))
+    ds = _pandas_rowaddr_ds(series, [100, 200])
+    schema = ds.schema(fetch_if_missing=False)
+    assert schema is not None
+    assert schema.types[schema.names.index("_rowaddr")] in (None, pa.uint64())
+
+    lr.update_columns_from_stream(path, ds)
+
+    assert lance.dataset(path).version == 2
+    assert lance.dataset(path).to_table()["value"].to_pylist() == [100, 200]
+
+
+def test_accepts_unmapped_schema_types_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(tmp_path / "table.lance")
+    lance.write_dataset(_table({"id": [1, 2], "value": [10, 20]}), path)
+    addresses = (
+        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist()
+    )
+    ds = _pandas_rowaddr_ds(_object_uint64_series(addresses), [100, 200])
+    monkeypatch.setattr(
+        ray.data.dataset.Schema, "types", property(lambda _: [None, pa.int64()])
+    )
+    schema = ds.schema(fetch_if_missing=False)
+    assert schema is not None
+    assert schema.types[schema.names.index("_rowaddr")] is None
+
+    lr.update_columns_from_stream(path, ds)
+
+    assert lance.dataset(path).version == 2
+    assert lance.dataset(path).to_table()["value"].to_pylist() == [100, 200]
+
+
+def test_rejects_pandas_object_non_uint64_in_worker(tmp_path: Path) -> None:
+    path = str(tmp_path / "table.lance")
+    lance.write_dataset(_table({"id": [1, 2], "value": [10, 20]}), path)
+    addresses = (
+        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist()
+    )
+    ds = _pandas_rowaddr_ds(
+        pd.Series([int(addr) for addr in addresses], dtype=object), [100, 200]
+    )
+    schema = ds.schema(fetch_if_missing=False)
+    assert schema is not None
+    assert schema.types[schema.names.index("_rowaddr")] is object
+
+    with pytest.raises(
+        RayTaskError, match="'_rowaddr' must have type uint64, got int64"
+    ):
+        lr.update_columns_from_stream(path, ds)
+
+    assert lance.dataset(path).version == 1
+    assert lance.dataset(path).to_table()["value"].to_pylist() == [10, 20]
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("no_columns", "at least one column to update"),
+        ("unknown_column", "not present in the target Lance dataset"),
+    ],
+)
+def test_pandas_known_schema_name_checks_still_apply(
+    tmp_path: Path, case: str, match: str
+) -> None:
+    path = str(tmp_path / "table.lance")
+    lance.write_dataset(_table({"id": [1, 2], "value": [10, 20]}), path)
+    addresses = (
+        lance.dataset(path).to_table(with_row_address=True)["_rowaddr"].to_pylist()
+    )
+    columns: dict[str, Any] = {"_rowaddr": _object_uint64_series(addresses)}
+    if case == "unknown_column":
+        columns["bogus"] = [100, 200]
+    ds = ray.data.from_pandas(pd.DataFrame(columns))
+    schema = ds.schema(fetch_if_missing=False)
+    assert schema is not None
+
+    with pytest.raises(ValueError, match=match):
+        lr.update_columns_from_stream(path, ds)
+
+    assert lance.dataset(path).version == 1
+    assert lance.dataset(path).to_table()["value"].to_pylist() == [10, 20]
+
+
+def test_derive_fragid_decodes_high_fragment_id() -> None:
+    high_rowaddr = ((2**31) + 5) << 32
+    batch = pa.table({"_rowaddr": pa.array([high_rowaddr], type=pa.uint64())})
+
+    result = _derive_fragid_from_rowaddr(batch)
+
+    assert result["_fragid"].to_pylist() == [2**31 + 5]
