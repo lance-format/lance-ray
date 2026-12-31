@@ -421,6 +421,10 @@ def _normalize_blob_ranges(
                 f"uint64, got {value!r}"
             )
         normalized[column] = (offset, length)
+    if blob_io_buffer_size is not None and blob_io_buffer_size > _MAX_BLOB_RANGE_END:
+        raise ValueError(
+            f"'blob_io_buffer_size' must fit in uint64, got {blob_io_buffer_size!r}"
+        )
     return normalized
 
 
@@ -768,11 +772,7 @@ def _read_fragments(
                     table.column(index),
                 )
 
-        if (
-            blob_range_plan is not None
-            and blob_ranges is not None
-            and table.num_rows > 0
-        ):
+        if blob_range_plan is not None and blob_ranges is not None:
             if "_rowaddr" not in table.column_names:
                 raise RuntimeError(
                     "blob_ranges scan did not return the _rowaddr column"
@@ -783,8 +783,12 @@ def _read_fragments(
                 requests = [
                     (row_address, offset, length) for row_address in row_addresses
                 ]
-                values = _read_blob_range_values(
-                    lance_ds, source_column, requests, blob_io_buffer_size
+                values = (
+                    _read_blob_range_values(
+                        lance_ds, source_column, requests, blob_io_buffer_size
+                    )
+                    if requests
+                    else []
                 )
                 output_index = table.schema.get_field_index(output_column)
                 if output_index == -1:

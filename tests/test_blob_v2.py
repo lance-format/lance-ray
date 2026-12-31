@@ -1521,6 +1521,11 @@ def test_blob_v2_range_read_validation_errors(tmp_path: Path) -> None:
         ),
         (
             v2_path,
+            {"blob_ranges": {"blob_a": (0, 1)}, "blob_io_buffer_size": 1 << 64},
+            "uint64",
+        ),
+        (
+            v2_path,
             {
                 "blob_ranges": {"blob_a": (0, 1)},
                 "blob_io_buffer_size": cast(Any, True),
@@ -1587,7 +1592,7 @@ def test_blob_v2_range_read_validation_errors(tmp_path: Path) -> None:
 
 
 def test_blob_v2_range_read_projection_and_scanner_boundaries(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "range_projection_boundaries.lance"
     table = pa.table(
@@ -1683,6 +1688,34 @@ def test_blob_v2_range_read_projection_and_scanner_boundaries(
                 blob_ranges={"blob": (0, 1)},
             )
         )
+
+    descriptor_schema = (
+        ds.scanner(blob_handling="blobs_descriptions", with_row_address=True)
+        .to_reader()
+        .schema
+    )
+    empty_batch = pa.RecordBatch.from_arrays(
+        [pa.array([], type=field.type) for field in descriptor_schema],
+        schema=descriptor_schema,
+    )
+
+    class EmptyScanner:
+        def to_reader(self) -> Any:
+            return iter([empty_batch])
+
+    monkeypatch.setattr(ds, "scanner", lambda **kwargs: EmptyScanner())
+    empty_blocks = list(
+        _read_fragments(
+            fragment_ids,
+            ds,
+            {},
+            blob_ranges={"blob": (0, 1)},
+        )
+    )
+    assert len(empty_blocks) == 1
+    assert empty_blocks[0].num_rows == 0
+    assert empty_blocks[0].schema.field("blob").type == pa.large_binary()
+    assert empty_blocks[0].schema.field("blob").nullable is True
 
 
 def test_blob_v2_range_plan_field_recursive_and_path_projection() -> None:
