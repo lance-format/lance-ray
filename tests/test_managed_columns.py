@@ -299,7 +299,12 @@ def test_unmanaged_commit_checks_route(
 
     def vend(request: Any) -> Any:
         response = describe(request)
-        if request.vend_credentials:
+        vending = (
+            request["vend_credentials"]
+            if isinstance(request, dict)
+            else request.vend_credentials
+        )
+        if vending:
             response.storage_options = {"token": "new"}
             if redirect:
                 response.storage_options["oss_endpoint"] = "other"
@@ -308,12 +313,10 @@ def test_unmanaged_commit_checks_route(
     def check_destination(
         destination: lance.LanceDataset, *args: Any, **kwargs: Any
     ) -> Any:
-        provider = destination._namespace_client
-        assert provider is not None
-        response = provider.describe_table(
-            DescribeTableRequest(id=["t"], vend_credentials=True)
-        )
-        assert response.storage_options["token"] == "new"
+        assert destination._namespace_client is not None
+        refreshed = destination.latest_storage_options()
+        assert refreshed is not None
+        assert refreshed["token"] == "new"
         return commit(destination, *args, **kwargs)
 
     monkeypatch.setattr(client, "describe_table", vend)
@@ -327,11 +330,17 @@ def test_unmanaged_commit_checks_route(
             transform={"extra": "id + 100"},
             read_version=tag,
             concurrency=1,
-            storage_options={"oss_endpoint": "original"},
+            storage_options={
+                "oss_endpoint": "original",
+                "token": "old",
+                "expires_at_millis": "1",
+            },
         )
 
     if redirect:
-        with pytest.raises(ValueError, match="storage route"):
+        with pytest.raises(
+            OSError, match="Credential refresh changed the planned storage route"
+        ):
             backfill()
         assert lance.dataset(ds.uri).version == 1
     else:

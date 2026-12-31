@@ -167,6 +167,52 @@ def test_commit_namespace_rejects_case_variant_route_change() -> None:
         guard.describe_table({"vend_credentials": True})
 
 
+def test_replay_advances_and_reuses_verified_watermark(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lance_ray._managed as managed_module
+
+    guard = managed_module._CommitNamespace(SimpleNamespace(), {})
+    transaction = SimpleNamespace(uuid="uuid")
+    catalog = SimpleNamespace(
+        read_transaction=Mock(return_value=transaction),
+        get_version=Mock(return_value={"timestamp": 1}),
+    )
+    physical = SimpleNamespace(
+        read_transaction=Mock(return_value=transaction),
+        get_version=Mock(return_value={"timestamp": 1}),
+    )
+    dataset: Any = SimpleNamespace(
+        version=1,
+        uri="uri",
+        initial_storage_options={},
+        checkout_version=Mock(return_value=catalog),
+    )
+    registrations: list[int] = []
+    monkeypatch.setattr(
+        managed_module,
+        "_check_registration",
+        lambda client, table_id, branch, version: registrations.append(version),
+    )
+    constructor = Mock(return_value=physical)
+    monkeypatch.setattr(managed_module, "LanceDataset", constructor)
+    monkeypatch.setattr(
+        "lance_ray.utils.with_resolved_uri",
+        lambda current: SimpleNamespace(uri=current.uri),
+    )
+    namespace = {"namespace_client": guard, "table_id": ["t"]}
+
+    managed_module._check_replay(dataset, namespace, None, 3)
+    assert registrations == [2, 3]
+    assert guard._verified_version == 3
+    assert constructor.call_count == 2
+
+    managed_module._check_replay(dataset, namespace, None, 3)
+    assert registrations == [2, 3]
+    assert constructor.call_count == 2
+    assert dataset.checkout_version.call_count == 2
+
+
 def test_guard_records_error_before_publication(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
