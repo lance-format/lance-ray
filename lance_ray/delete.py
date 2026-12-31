@@ -1,25 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
-import os
 from typing import Any, Optional
-from urllib.parse import urlsplit
 
 import lance
 from lance.fragment import FragmentMetadata
 
 from .pool import get_or_create_pool
-from .utils import get_namespace_kwargs, validate_uri_or_namespace
-
-
-def _absolute_uri(uri: str) -> str:
-    path = os.fspath(uri)
-    if urlsplit(path).scheme and not os.path.splitdrive(path)[0]:
-        return path
-    # Lance expands the current user's home in local paths.
-    if path == "~" or path.startswith(("~/", "~" + os.sep)):
-        path = os.path.expanduser(path)
-    return os.path.abspath(path)
+from .utils import absolute_uri, get_namespace_kwargs, validate_uri_or_namespace
 
 
 def _partition_fragments(
@@ -96,7 +84,7 @@ def delete(
     if not isinstance(predicate, str) or not predicate.strip():
         raise ValueError("predicate must be a non-empty SQL string")
     if uri is not None:
-        uri = _absolute_uri(uri)
+        uri = absolute_uri(uri)
 
     def open_dataset(version: Optional[int] = None) -> lance.LanceDataset:
         return lance.dataset(
@@ -107,11 +95,11 @@ def delete(
         )
 
     dataset = open_dataset()
-    planned_uri, version = _absolute_uri(dataset.uri), dataset.version
+    planned_uri, version = absolute_uri(dataset.uri), dataset.version
 
     def run(fragment_ids: list[int]) -> tuple[list[FragmentMetadata], list[int], int]:
         snapshot = open_dataset(version)
-        if _absolute_uri(snapshot.uri) != planned_uri:
+        if absolute_uri(snapshot.uri) != planned_uri:
             raise RuntimeError("Table location changed during distributed delete")
         return _delete_fragments(snapshot, fragment_ids, predicate)
 
