@@ -43,7 +43,7 @@ class LanceDatasource(Datasource):
         self,
         uri: Optional[str] = None,
         table_id: Optional[list[str]] = None,
-        columns: Optional[list[str]] = None,
+        columns: Optional[list[str] | dict[str, str]] = None,
         filter: Optional[str] = None,
         storage_options: Optional[dict[str, str]] = None,
         scanner_options: Optional[dict[str, Any]] = None,
@@ -74,7 +74,7 @@ class LanceDatasource(Datasource):
             if base_store_params is not None
             else dataset_base_store_params
         )
-        self._scanner_options = scanner_options or {}
+        self._scanner_options = dict(scanner_options or {})
         if columns is not None:
             self._scanner_options["columns"] = columns
         if filter is not None:
@@ -111,9 +111,10 @@ class LanceDatasource(Datasource):
         if self._blob_ranges is not None:
             _validate_blob_range_scanner_options(self._scanner_options)
             _resolve_blob_range_plan(
-                self.lance_dataset.schema,
+                _raw_dataset_schema(self.lance_dataset),
                 self._scanner_options.get("columns"),
                 self._blob_ranges,
+                with_metadata=self._with_metadata,
             )
 
     @property
@@ -322,6 +323,11 @@ def _read_fragments_with_retry(
     )
 
 
+def _raw_dataset_schema(lance_ds: lance.LanceDataset) -> pa.Schema:
+    raw_dataset = getattr(lance_ds, "_ds", None)
+    return cast(pa.Schema, getattr(raw_dataset, "schema", lance_ds.schema))
+
+
 def _is_blob_field(f: pa.Field[Any]) -> Optional[str]:
     """Detect Lance blob columns.
 
@@ -425,18 +431,21 @@ def _validate_blob_range_scanner_options(scanner_options: dict[str, Any]) -> Non
                 f"scanner_options[{option!r}] conflicts with 'blob_ranges'; "
                 "blob range reads manage blob_handling and with_row_address"
             )
-
-
-def _contains_blob_v2(dtype: pa.DataType) -> bool:
-    if isinstance(dtype, pa.ExtensionType):
-        return (
-            cast(Optional[str], getattr(dtype, "extension_name", None))
-            == "lance.blob.v2"
+    if scanner_options.get("include_deleted_rows"):
+        raise ValueError(
+            "scanner_options['include_deleted_rows'] conflicts with 'blob_ranges'; "
+            "deleted rows do not have physical row addresses"
         )
+
+
+def _contains_blob(field: pa.Field[Any]) -> bool:
+    if _is_blob_field(field) is not None:
+        return True
+    dtype = field.type
     if pa.types.is_struct(dtype):
         struct_type = cast(Any, dtype)
         return any(
-            _contains_blob_v2(struct_type.field(index).type)
+            _contains_blob(struct_type.field(index))
             for index in range(struct_type.num_fields)
         )
     if (
@@ -444,31 +453,52 @@ def _contains_blob_v2(dtype: pa.DataType) -> bool:
         or pa.types.is_large_list(dtype)
         or pa.types.is_fixed_size_list(dtype)
     ):
-        return _contains_blob_v2(cast(Any, dtype).value_type)
+        return _contains_blob(cast(Any, dtype).value_field)
     if pa.types.is_map(dtype):
         map_type = cast(Any, dtype)
-        return _contains_blob_v2(map_type.key_type) or _contains_blob_v2(
-            map_type.item_type
-        )
+        return _contains_blob(map_type.key_field) or _contains_blob(map_type.item_field)
     return False
 
 
 def _direct_column_reference(expression: str, field_names: set[str]) -> Optional[str]:
     text = expression.strip()
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "`"):
+    if len(text) >= 2 and text[0] == text[-1] == "`":
         text = text[1:-1]
     return text if text in field_names else None
 
 
-def _simple_path_parts(expression: str) -> Optional[list[str]]:
+def _sql_path_parts(expression: str) -> Optional[list[str]]:
+    """Parse a dotted SQL path, allowing backticks per identifier segment."""
     text = expression.strip()
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "`"):
-        text = text[1:-1]
     if not text:
         return None
-    parts = text.split(".")
-    if not all(part.isidentifier() for part in parts):
-        return None
+    parts: list[str] = []
+    index = 0
+    while index < len(text):
+        if text[index] == "`":
+            end = text.find("`", index + 1)
+            if end < 0:
+                return None
+            part = text[index + 1 : end]
+            if not part:
+                return None
+            index = end + 1
+        else:
+            end = text.find(".", index)
+            if end < 0:
+                end = len(text)
+            part = text[index:end]
+            if not part.isidentifier():
+                return None
+            index = end
+        parts.append(part)
+        if index == len(text):
+            break
+        if text[index] != ".":
+            return None
+        index += 1
+        if index == len(text):
+            return None
     return parts
 
 
@@ -499,6 +529,7 @@ def _resolve_blob_range_plan(
     schema: pa.Schema,
     columns: Any,
     blob_ranges: dict[str, tuple[int, int]],
+    with_metadata: bool = False,
 ) -> dict[str, str]:
     """Map each ranged source column to its projected output column name."""
     field_names = set(schema.names)
@@ -513,7 +544,7 @@ def _resolve_blob_range_plan(
 
     # (output_name, direct source column if the projection is a direct reference)
     projections: list[tuple[str, Optional[str]]] = []
-    expressions: list[tuple[str, str]] = []
+    expressions: list[tuple[str, str, Optional[list[str]]]] = []
     if columns is None:
         projections.extend((field.name, field.name) for field in schema)
     elif isinstance(columns, dict):
@@ -531,7 +562,9 @@ def _resolve_blob_range_plan(
             source = _direct_column_reference(expression, field_names)
             projections.append((output_name, source))
             if source is None:
-                expressions.append((output_name, expression))
+                expressions.append(
+                    (output_name, expression, _sql_path_parts(expression))
+                )
     elif isinstance(columns, list | tuple):
         for entry in columns:
             if not isinstance(entry, str):
@@ -541,13 +574,20 @@ def _resolve_blob_range_plan(
                 continue
             source = entry if entry in field_names else None
             projections.append((entry, source))
-            if source is None:
-                expressions.append((entry, entry))
+            if source is None and entry != "_rowid":
+                expressions.append((entry, entry, entry.split(".")))
     else:
         raise ValueError(
             "columns must be a list, tuple, or dict when blob_ranges is set, "
             f"got {type(columns).__name__}"
         )
+
+    for output_name, _ in projections:
+        if output_name == "_rowaddr" or (with_metadata and output_name == "_fragid"):
+            raise ValueError(
+                f"projected output column {output_name!r} conflicts with "
+                "Lance row metadata when blob_ranges is set"
+            )
 
     projected_v2: dict[str, list[str]] = {}
     projected_nested_blob: list[str] = []
@@ -563,7 +603,7 @@ def _resolve_blob_range_plan(
             )
         if kind == "v2":
             projected_v2.setdefault(source, []).append(output_name)
-        elif _contains_blob_v2(field.type):
+        elif _contains_blob(field):
             projected_nested_blob.append(output_name)
     if projected_nested_blob:
         raise ValueError(
@@ -571,8 +611,7 @@ def _resolve_blob_range_plan(
             f"{projected_nested_blob!r}"
         )
 
-    for output_name, expression in expressions:
-        path_parts = _simple_path_parts(expression)
+    for output_name, expression, path_parts in expressions:
         path_field = (
             _resolve_schema_path(schema, path_parts) if path_parts is not None else None
         )
@@ -582,7 +621,7 @@ def _resolve_blob_range_plan(
                 "statically proven free of Blob v2 columns; project Blob v2 "
                 "columns directly instead"
             )
-        if _is_blob_field(path_field) is not None or _contains_blob_v2(path_field.type):
+        if _contains_blob(path_field):
             raise ValueError(
                 f"columns[{output_name!r}] expression {expression!r} must not "
                 "reference a blob column; project Blob v2 columns directly instead"
@@ -691,10 +730,16 @@ def _read_fragments(
     scan_opts["fragments"] = fragments
     blob_range_plan: Optional[dict[str, str]] = None
     if blob_ranges is not None:
+        _validate_blob_range_scanner_options(scan_opts)
+        if isinstance(scan_opts.get("columns"), tuple):
+            scan_opts["columns"] = list(scan_opts["columns"])
         scan_opts["blob_handling"] = "blobs_descriptions"
         scan_opts["with_row_address"] = True
         blob_range_plan = _resolve_blob_range_plan(
-            lance_ds.schema, scan_opts.get("columns"), blob_ranges
+            _raw_dataset_schema(lance_ds),
+            scan_opts.get("columns"),
+            blob_ranges,
+            with_metadata=with_metadata,
         )
     else:
         if any(_is_blob_field(field) for field in lance_ds.schema):
@@ -753,7 +798,9 @@ def _read_fragments(
                     pa.field(
                         output_field.name,
                         pa.large_binary(),
-                        nullable=output_field.nullable,
+                        nullable=_raw_dataset_schema(lance_ds)
+                        .field(source_column)
+                        .nullable,
                     ),
                     pa.array(values, type=pa.large_binary()),
                 )
@@ -765,9 +812,7 @@ def _read_fragments(
             fragid_values = pc.shift_right(rowaddr_col, pa.scalar(32, type=pa.uint64()))
             table = table.append_column("_fragid", fragid_values)
 
-        if not with_metadata:
-            for col in ("_rowaddr", "_fragid"):
-                if col in table.column_names:
-                    table = table.drop_columns([col])
+        if not with_metadata and "_rowaddr" in table.column_names:
+            table = table.drop_columns(["_rowaddr"])
 
         yield table

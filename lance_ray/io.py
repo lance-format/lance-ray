@@ -56,7 +56,7 @@ def read_lance(
     uri: Optional[str] = None,
     *,
     table_id: Optional[list[str]] = None,
-    columns: Optional[list[str]] = None,
+    columns: Optional[list[str] | dict[str, str]] = None,
     filter: Optional[str] = None,
     storage_options: Optional[dict[str, Any]] = None,
     base_store_params: Optional[dict[str, dict[str, Any]]] = None,
@@ -99,7 +99,8 @@ def read_lance(
             must be provided.
         table_id: The table identifier as a list of strings. Must be provided together
             with namespace_impl and namespace_properties.
-        columns: The columns to read. By default, all columns are read.
+        columns: The columns to read, either a list of names or a mapping from
+            output names to SQL expressions. By default, all columns are read.
         filter: Read returns only the rows matching the filter. By default, no
             filter is applied.
         storage_options: Extra options that make sense for a particular storage

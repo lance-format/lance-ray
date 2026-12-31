@@ -1263,7 +1263,7 @@ def test_blob_v2_range_read_aliased_and_multiple_columns(
 
     aliased = lr.read_lance(
         str(path),
-        columns=cast(Any, {"payload": "blob_a", "id": "id"}),
+        columns={"payload": "blob_a", "id": "id"},
         blob_ranges={"blob_a": (2, 4)},
     ).take_all()
     assert sorted(aliased, key=lambda row: row["id"]) == [
@@ -1276,7 +1276,7 @@ def test_blob_v2_range_read_aliased_and_multiple_columns(
 
     quoted = lr.read_lance(
         str(path),
-        scanner_options={"columns": {"payload": '"blob_a"', "id": "id"}},
+        scanner_options={"columns": {"payload": "`blob_a`", "id": "id"}},
         blob_ranges={"blob_a": (1, 3)},
     ).take_all()
     assert sorted(quoted, key=lambda row: row["id"]) == [
@@ -1498,6 +1498,14 @@ def test_blob_v2_range_read_validation_errors(tmp_path: Path) -> None:
         ),
         (
             v2_path,
+            {
+                "scanner_options": {"include_deleted_rows": True},
+                "blob_ranges": {"blob_a": (0, 1)},
+            },
+            "include_deleted_rows",
+        ),
+        (
+            v2_path,
             {"blob_io_buffer_size": 1024},
             "requires 'blob_ranges'",
         ),
@@ -1576,6 +1584,145 @@ def test_blob_v2_range_read_validation_errors(tmp_path: Path) -> None:
     for columns, match in nested_invalid_columns:
         with pytest.raises(ValueError, match=match):
             _resolve_blob_range_plan(nested_schema, columns, {"blob_a": (0, 1)})
+
+
+def test_blob_v2_range_read_projection_and_scanner_boundaries(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "range_projection_boundaries.lance"
+    table = pa.table(
+        {
+            "id": [0, 1],
+            "_fragid": pa.array([10, 11], type=pa.uint64()),
+            "blob": blob_array([b"abcdef", None]),
+        },
+        schema=pa.schema(
+            [
+                pa.field("id", pa.int64()),
+                pa.field("_fragid", pa.uint64()),
+                blob_field("blob"),
+            ]
+        ),
+    )
+    ds = lance.write_dataset(
+        table, path, data_storage_version="2.2", enable_stable_row_ids=True
+    )
+
+    options: dict[str, Any] = {"batch_size": 2}
+    rows = lr.read_lance(
+        str(path),
+        columns=["id", "blob", "_fragid", "_rowid"],
+        scanner_options=options,
+        dataset_options={"default_scan_options": {"batch_size": 2}},
+        blob_ranges={"blob": (1, 3)},
+    ).take_all()
+    assert options == {"batch_size": 2}
+    assert sorted(rows, key=lambda row: row["id"]) == [
+        {"id": 0, "blob": b"bcd", "_fragid": 10, "_rowid": 0},
+        {"id": 1, "blob": None, "_fragid": 11, "_rowid": 1},
+    ]
+
+    tuple_rows = lr.read_lance(
+        str(path),
+        scanner_options={"columns": ("id", "blob")},
+        blob_ranges={"blob": (0, 2)},
+    ).take_all()
+    assert sorted(tuple_rows, key=lambda row: row["id"]) == [
+        {"id": 0, "blob": b"ab"},
+        {"id": 1, "blob": None},
+    ]
+
+    shared_rows = lr.read_lance(
+        str(path),
+        columns=["id", "blob"],
+        scanner_options=options,
+        blob_ranges={"blob": (0, 2)},
+    ).take_all()
+    assert sorted(shared_rows, key=lambda row: row["id"]) == [
+        {"id": 0, "blob": b"ab"},
+        {"id": 1, "blob": None},
+    ]
+    assert options == {"batch_size": 2}
+
+    late_options: dict[str, Any] = {"batch_size": 2}
+    late_dataset = lr.read_lance(
+        str(path),
+        columns=["id", "blob"],
+        scanner_options=late_options,
+        blob_ranges={"blob": (0, 2)},
+    )
+    late_options["columns"] = ["id"]
+    assert sorted(late_dataset.take_all(), key=lambda row: row["id"]) == [
+        {"id": 0, "blob": b"ab"},
+        {"id": 1, "blob": None},
+    ]
+
+    for output_name, with_metadata in (("_rowaddr", False), ("_fragid", True)):
+        with pytest.raises(ValueError, match=output_name):
+            lr.read_lance(
+                str(path),
+                scanner_options={"columns": {output_name: "id", "payload": "blob"}},
+                with_metadata=with_metadata,
+                blob_ranges={"blob": (0, 1)},
+            )
+
+    with pytest.raises(ValueError, match="statically proven"):
+        lr.read_lance(
+            str(path),
+            scanner_options={"columns": {"payload": '"blob"', "id": "id"}},
+            blob_ranges={"blob": (0, 1)},
+        )
+
+    fragment_ids = [fragment.fragment_id for fragment in ds.get_fragments()]
+    with pytest.raises(ValueError, match="include_deleted_rows"):
+        list(
+            _read_fragments(
+                fragment_ids,
+                ds,
+                {"include_deleted_rows": True},
+                blob_ranges={"blob": (0, 1)},
+            )
+        )
+
+
+def test_blob_v2_range_plan_field_recursive_and_path_projection() -> None:
+    legacy_field = pa.field(
+        "legacy",
+        pa.large_binary(),
+        metadata={b"lance-encoding:blob": b"true"},
+    )
+    nested_types = [
+        pa.struct([legacy_field]),
+        pa.list_(legacy_field),
+        pa.large_list(legacy_field),
+        pa.list_(legacy_field, 2),
+        pa.map_(pa.string(), cast(Any, legacy_field)),
+    ]
+    for nested_type in nested_types:
+        schema = pa.schema([blob_field("blob_a"), pa.field("nested", nested_type)])
+        with pytest.raises(ValueError, match="nested Blob v2"):
+            _resolve_blob_range_plan(schema, None, {"blob_a": (0, 1)})
+
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            blob_field("blob_a"),
+            pa.field("info", pa.struct([pa.field("my-field", pa.int64())])),
+        ]
+    )
+    valid_projections: list[list[str] | dict[str, str]] = [
+        ["id", "blob_a", "info.my-field"],
+        ["id", "blob_a", "_rowid"],
+        {"id": "id", "payload": "blob_a", "nested": "`info`.`my-field`"},
+    ]
+    for columns in valid_projections:
+        assert _resolve_blob_range_plan(schema, columns, {"blob_a": (0, 1)}) == {
+            "blob_a": "blob_a" if isinstance(columns, list) else "payload"
+        }
+
+    for columns in ([" id ", "blob_a"], {"payload": "blob_a", "x": "`info.my-field`"}):
+        with pytest.raises(ValueError, match="statically proven"):
+            _resolve_blob_range_plan(schema, columns, {"blob_a": (0, 1)})
 
 
 def test_blob_v2_range_result_alignment_and_request_index() -> None:
