@@ -1,5 +1,6 @@
 """Test cases for lance_ray.compaction module."""
 
+import os
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -11,10 +12,14 @@ import lance_ray as lr
 import pyarrow as pa
 import pytest
 import ray
+from lance.file import LanceFileSession
 from lance.lance import CompactionMetrics
 from lance.optimize import Compaction, CompactionOptions
+from lance_ray import compaction as compaction_mod
+from lance_ray import index as index_mod
 
 import pandas as pd
+from _ray_test_support import fail_first_attempt
 
 
 @pytest.fixture
@@ -645,6 +650,299 @@ class TestDistributedCompaction:
         assert dataset.count_rows() == 20, "Should still have 20 total rows"
 
 
+def _create_small_fragments(path: Path, count: int = 8) -> lance.LanceDataset:
+    return create_dataset_with_fragments(
+        path,
+        [pd.DataFrame({"id": range(i * 10, (i + 1) * 10)}) for i in range(count)],
+    )
+
+
+class TestCompactionTaskFailures:
+    """Failed compaction tasks stop the run early or are retried."""
+
+    def test_late_failure_discards_acknowledged_rewrites(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "late-failure.lance"
+        rows = pa.table({"id": range(80)})
+        dataset = lance.write_dataset(rows, path, max_rows_per_file=10)
+        options = CompactionOptions(target_rows_per_fragment=20, num_threads=1)
+        plan = Compaction.plan(dataset, options)
+        assert plan.num_tasks() == 4
+        data_dir = path / "data"
+        other_writer = data_dir / "pending.lance"
+        other_writer.write_bytes(b"another writer")
+        original_files = set(data_dir.iterdir())
+        reclaimed = []
+        delete_file = LanceFileSession.delete_file
+
+        def record_delete(session: LanceFileSession, name: str) -> None:
+            assert (path / name).is_file()
+            reclaimed.append(name)
+            delete_file(session, name)
+
+        monkeypatch.setattr(LanceFileSession, "delete_file", record_delete)
+        source = data_dir / plan.tasks[-1].fragments[0].files[0].path
+        hidden = tmp_path / source.name
+        source.rename(hidden)
+        try:
+            with pytest.raises(RuntimeError, match="Compaction failed"):
+                lr.compact_files(str(path), num_workers=1, compaction_options=options)
+        finally:
+            hidden.rename(source)
+
+        reopened = lance.dataset(path)
+        assert reopened.version == dataset.version
+        assert reopened.to_table() == rows
+        assert len(set(reclaimed)) == 3
+        assert set(data_dir.iterdir()) == original_files
+        assert other_writer.read_bytes() == b"another writer"
+
+    def test_discard_keeps_original_and_alternate_base_files(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        dataset = MagicMock()
+        delete_file = dataset.new_file_session.return_value.delete_file
+        delete_file.side_effect = [OSError("busy"), None]
+        source = lance.fragment.DataFile("input.lance", [0])
+        external = lance.fragment.DataFile("external.lance", [1], base_id=0)
+        rewrite = MagicMock(
+            new_fragments=[
+                MagicMock(
+                    files=[
+                        source,
+                        external,
+                        lance.fragment.DataFile("fresh-a.lance", [0]),
+                        lance.fragment.DataFile("fresh-b.lance", [1]),
+                    ]
+                )
+            ],
+        )
+        completed = [{"result": rewrite, "fragments": [MagicMock(files=[source])]}]
+        compaction_mod._discard_uncommitted_rewrites(dataset, completed)
+        assert {call.args[0] for call in delete_file.call_args_list} == {
+            "data/fresh-a.lance",
+            "data/fresh-b.lance",
+        }
+        assert "Could not discard 1 uncommitted compaction files" in caplog.text
+
+    def test_lost_commit_acknowledgement_keeps_published_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "published.lance"
+        rows = pa.table({"id": range(20)})
+        dataset = lance.write_dataset(rows, path, max_rows_per_file=5)
+        commit = Compaction.commit
+
+        def lose_reply(*args: Any) -> None:
+            commit(*args)
+            raise OSError("commit acknowledgement lost")
+
+        monkeypatch.setattr(Compaction, "commit", lose_reply)
+        with pytest.raises(OSError, match="acknowledgement lost"):
+            lr.compact_files(str(path), num_workers=1)
+        reopened = lance.dataset(path)
+        assert reopened.version > dataset.version
+        assert len(reopened.get_fragments()) == 1
+        assert reopened.to_table() == rows
+
+    @pytest.mark.parametrize("retries", [0, 2])
+    def test_failed_task_stops_the_run(self, temp_dir: str, retries: int) -> None:
+        """Once a task fails for good, no further task is started.
+
+        With one worker the failing task runs first, and its retries run before
+        any other task, so no other task may write a rewritten fragment.
+        """
+        path = Path(temp_dir) / "fail_fast"
+        dataset = _create_small_fragments(path)
+        options = CompactionOptions(target_rows_per_fragment=20, num_threads=1)
+        plan = Compaction.plan(dataset, options)
+        assert plan.num_tasks() >= 3
+        first_fragment = plan.tasks[0].fragments[0].id
+        fragment = next(
+            f for f in dataset.get_fragments() if f.fragment_id == first_fragment
+        )
+        os.remove(path / "data" / fragment.data_files()[0].path)
+        files_before = set(os.listdir(path / "data"))
+        version_before = lance.dataset(str(path)).version
+
+        with pytest.raises(RuntimeError, match="Compaction failed: task for fragments"):
+            lr.compact_files(
+                uri=str(path),
+                compaction_options=options,
+                num_workers=1,
+                max_task_retries=retries,
+            )
+
+        assert set(os.listdir(path / "data")) == files_before
+        assert lance.dataset(str(path)).version == version_before
+
+    def test_fail_fast_acknowledges_ready_siblings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A success finishing alongside the failure is acknowledged before the raise."""
+        from types import SimpleNamespace
+
+        class Ref:
+            def __init__(self, value: Any) -> None:
+                self.value = value
+
+        class Ready:
+            def remote(self) -> Ref:
+                return Ref("ready")
+
+        class Run:
+            def remote(self, handler: Any, batch: int) -> Ref:
+                return Ref(handler(batch))
+
+        class Worker:
+            def __init__(self) -> None:
+                self.run = Run()
+                self.__ray_ready__ = Ready()
+
+        class WorkerClass:
+            def remote(self) -> Worker:
+                return Worker()
+
+        def handler(batch: int) -> dict[str, Any]:
+            if batch == 1:
+                return {"status": "error", "error": "boom"}
+            return {"status": "success", "fragments": [batch]}
+
+        def wait(refs: list[Any], *, num_returns: int, timeout: Any = None) -> Any:
+            if timeout == 0:
+                return list(refs), []
+            # The last dispatched ref wins when several finish together.
+            return [refs[-1]], refs[:-1]
+
+        monkeypatch.setattr(
+            index_mod,
+            "ray",
+            SimpleNamespace(
+                remote=lambda **kwargs: lambda cls: WorkerClass(),
+                wait=wait,
+                get=lambda ref: ref.value,
+                kill=lambda worker: None,
+            ),
+        )
+        acknowledged: list[int] = []
+
+        with pytest.raises(RuntimeError, match="boom"):
+            index_mod._map_async_with_pool(
+                lambda: handler,
+                [0, 1, 2],
+                num_workers=2,
+                ray_remote_args=None,
+                error_prefix="Compaction failed",
+                fail_fast=True,
+                on_result=lambda index, result: acknowledged.append(index),
+            )
+
+        assert acknowledged == [1, 0]
+
+    def test_failed_tasks_are_retried(
+        self, temp_dir: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every task fails once; with a retry each succeeds and the table commits."""
+        path = Path(temp_dir) / "retry"
+        _create_small_fragments(path)
+        markers = Path(temp_dir) / "markers"
+        markers.mkdir()
+        real_handler = compaction_mod._handle_compaction_task
+        monkeypatch.setattr(
+            compaction_mod,
+            "_handle_compaction_task",
+            lambda **kwargs: fail_first_attempt(real_handler(**kwargs), str(markers)),
+        )
+        options = CompactionOptions(target_rows_per_fragment=20, num_threads=1)
+
+        metrics = lr.compact_files(
+            uri=str(path),
+            compaction_options=options,
+            num_workers=2,
+            max_task_retries=1,
+        )
+
+        assert metrics is not None
+        assert metrics.fragments_removed == 8
+        assert len(os.listdir(markers)) == metrics.fragments_added
+        dataset = lance.dataset(str(path))
+        ids = [
+            value for value in dataset.to_table()["id"].to_pylist() if value is not None
+        ]
+        assert sorted(ids) == list(range(80))
+
+    def test_task_failure_without_retries_raises(
+        self, temp_dir: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The default of zero retries keeps a failing task fatal."""
+        path = Path(temp_dir) / "no_retry"
+        _create_small_fragments(path)
+        markers = Path(temp_dir) / "markers"
+        markers.mkdir()
+        real_handler = compaction_mod._handle_compaction_task
+        monkeypatch.setattr(
+            compaction_mod,
+            "_handle_compaction_task",
+            lambda **kwargs: fail_first_attempt(real_handler(**kwargs), str(markers)),
+        )
+        version_before = lance.dataset(str(path)).version
+
+        with pytest.raises(RuntimeError, match="Compaction failed: transient failure"):
+            lr.compact_files(
+                uri=str(path),
+                compaction_options=CompactionOptions(
+                    target_rows_per_fragment=20, num_threads=1
+                ),
+                num_workers=2,
+            )
+
+        assert lance.dataset(str(path)).version == version_before
+
+    def test_invalid_max_task_retries_raises(self, temp_dir: str) -> None:
+        with pytest.raises(ValueError, match="max_task_retries must be non-negative"):
+            lr.compact_files(uri=str(Path(temp_dir) / "any"), max_task_retries=-1)
+        with pytest.raises(ValueError, match="max_task_retries must be non-negative"):
+            lr.compact_database(
+                database=["db"],
+                namespace_impl="dir",
+                namespace_properties={"root": temp_dir},
+                max_task_retries=-1,
+            )
+
+    def test_compact_database_non_positive_num_workers_raises(
+        self, temp_dir: str
+    ) -> None:
+        with pytest.raises(ValueError, match="num_workers must be positive"):
+            lr.compact_database(
+                database=["db"],
+                namespace_impl="dir",
+                namespace_properties={"root": temp_dir},
+                num_workers=0,
+            )
+
+    def test_non_positive_num_workers_raises(self, temp_dir: str) -> None:
+        path = Path(temp_dir) / "workers"
+        _create_small_fragments(path, count=2)
+
+        for count in (0, -1):
+            with pytest.raises(ValueError, match="num_workers must be positive"):
+                lr.compact_files(
+                    uri=str(path),
+                    compaction_options=CompactionOptions(target_rows_per_fragment=100),
+                    num_workers=count,
+                )
+
+    def test_non_positive_num_workers_raises_when_nothing_to_compact(
+        self, temp_dir: str
+    ) -> None:
+        path = Path(temp_dir) / "workers_idle"
+        _create_small_fragments(path, count=1)
+
+        with pytest.raises(ValueError, match="num_workers must be positive"):
+            lr.compact_files(uri=str(path), num_workers=0)
+
+
 class TestCompactDatabase:
     """Test cases for compact_database functionality."""
 
@@ -691,6 +989,34 @@ class TestCompactDatabase:
         args, kwargs = mock_namespace.list_tables.call_args
         request = args[0] if args else kwargs.get("request")
         assert request is not None and request.id == ["my_db"]
+
+    def test_compact_database_passes_max_task_retries_to_every_table(self) -> None:
+        mock_response = MagicMock()
+        mock_response.tables = ["t1", "t2"]
+        mock_response.page_token = None
+        mock_namespace = MagicMock()
+        mock_namespace.list_tables.return_value = mock_response
+
+        with (
+            patch(
+                "lance_ray.compaction.get_or_create_namespace",
+                return_value=mock_namespace,
+            ),
+            patch("lance_ray.compaction.compact_files") as compact_files,
+        ):
+            lr.compact_database(
+                database=["db"],
+                namespace_impl="dir",
+                namespace_properties={"root": "/tmp"},
+                max_task_retries=3,
+            )
+
+        assert [c.kwargs["table_id"] for c in compact_files.call_args_list] == [
+            ["db", "t1"],
+            ["db", "t2"],
+        ]
+        retries = {c.kwargs["max_task_retries"] for c in compact_files.call_args_list}
+        assert retries == {3}
 
     def test_compact_database_two_tables_both_compacted(self, temp_dir: str) -> None:
         """compact_database compacts all tables under the given database."""
