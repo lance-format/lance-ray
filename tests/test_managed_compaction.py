@@ -19,6 +19,7 @@ from lance.namespace import (
     RestAdapter,
 )
 from lance.optimize import Compaction, CompactionOptions
+from lance_namespace import CreateNamespaceRequest
 from lance_ray import compaction, utils
 
 
@@ -190,6 +191,11 @@ def test_managed_compaction_plans_on_catalog_head(
     )
     assert len(physical.get_fragments()) == (4 if needs_rewrite else 3)
     if needs_rewrite:
+
+        def fail_pool(*args: Any, **kwargs: Any) -> Any:
+            pytest.fail("Pool started before managed history pre-flight")
+
+        monkeypatch.setattr(compaction, "Pool", fail_pool)
         with pytest.raises(ValueError, match="unpublished"):
             lr.compact_files(num_workers=1, **args)
     else:
@@ -234,7 +240,7 @@ def test_compaction_checks_late_rebase_identity(
     monkeypatch.setattr(client, "describe_table_version", resolve)
     monkeypatch.setattr(Compaction, "commit", staticmethod(append_before_commit))
     if divergent:
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match="Commit result for version 3 is unknown"):
             lr.compact_files(num_workers=1, **args)
         assert client.retrieve_ops_metrics()["create_table_version"] == 2
     else:
@@ -473,3 +479,219 @@ def test_managed_compaction_keeps_planned_target(
         num_workers=1,
     )
     assert metrics is not None and metrics.fragments_removed == 4
+
+
+def test_managed_compaction_uses_multiple_workers(
+    managed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args, client = managed
+    rows = pa.table({"id": range(32)})
+    named: dict[str, Any] = dict(namespace_client=client, table_id=["t"])
+    original = lance.write_dataset(rows, max_rows_per_file=4, **named)
+    assert len(original.get_fragments()) == 8
+    options = CompactionOptions(target_rows_per_fragment=8, num_threads=1)
+    assert Compaction.plan(original, options).num_tasks() >= 2
+
+    from ray.util.multiprocessing import Pool as RayPool
+
+    pool_sizes: list[int] = []
+
+    def make_pool(*args: Any, **kwargs: Any) -> Any:
+        pool_sizes.append(int(kwargs["processes"]))
+        return RayPool(*args, **kwargs)
+
+    monkeypatch.setattr(compaction, "Pool", make_pool)
+    result = lr.compact_files(num_workers=2, compaction_options=options, **args)
+    assert pool_sizes == [2]
+    assert result is not None and result.fragments_removed == 8
+    reader = lance.dataset(
+        namespace_client=ln.connect("rest", args["namespace_properties"]),
+        table_id=["t"],
+    )
+    assert len(reader.get_fragments()) == 4
+    assert reader.to_table().sort_by("id").equals(rows)
+
+
+def test_managed_database_compacts_tables(managed: Any) -> None:
+    args, client = managed
+    database = ["compact_db"]
+    client.create_namespace(CreateNamespaceRequest(id=database))
+    rows = pa.table({"id": range(8)})
+    table_ids = [database + [name] for name in ("a", "b")]
+    for table_id in table_ids:
+        lance.write_dataset(
+            rows,
+            namespace_client=client,
+            table_id=table_id,
+            max_rows_per_file=2,
+        )
+    options = CompactionOptions(target_rows_per_fragment=8, num_threads=1)
+    results = lr.compact_database(
+        database=database,
+        namespace_impl="rest",
+        namespace_properties=args["namespace_properties"],
+        compaction_options=options,
+        num_workers=1,
+    )
+    assert [result["table_id"] for result in results] == table_ids
+    for table_id, result in zip(table_ids, results, strict=True):
+        metrics = result["metrics"]
+        assert metrics is not None and metrics.fragments_removed == 4
+        reader = lance.dataset(
+            namespace_client=ln.connect("rest", args["namespace_properties"]),
+            table_id=table_id,
+        )
+        assert reader.version > 1
+        assert len(reader.get_fragments()) == 1
+        assert reader.to_table().sort_by("id").equals(rows)
+
+
+def test_managed_rewrite_rejects_dropped_storage_route(
+    managed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args, client = managed
+    rows = pa.table({"id": range(32)})
+    named: dict[str, Any] = dict(namespace_client=client, table_id=["t"])
+    lance.write_dataset(rows, max_rows_per_file=8, **named)
+    options = {"aws_endpoint": "https://a.invalid", "aws_session_token": "old"}
+    describe = client.describe_table
+    reopen = compaction._reopen_for_commit
+    dropped = False
+
+    def describe_with_options(request: Any) -> Any:
+        response = describe(request)
+        response.storage_options = (
+            {"aws_session_token": "new"} if dropped else dict(options)
+        )
+        return response
+
+    def drop_on_reopen(*args: Any) -> lance.LanceDataset:
+        nonlocal dropped
+        dropped = True
+        return reopen(*args)
+
+    monkeypatch.setattr(client, "describe_table", describe_with_options)
+    monkeypatch.setattr(compaction, "_reopen_for_commit", drop_on_reopen)
+    with pytest.raises(ValueError, match="managed snapshot"):
+        lr.compact_files(num_workers=1, **args)
+    assert dropped
+    assert client.retrieve_ops_metrics()["create_table_version"] == 1
+
+
+def test_managed_compaction_pins_on_demand_storage_route(
+    managed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args, client = managed
+    rows = pa.table({"id": range(32)})
+    lance.write_dataset(
+        rows,
+        namespace_client=client,
+        table_id=["t"],
+        max_rows_per_file=8,
+    )
+    route = {"aws_region": "us-east-1", "aws_endpoint": "https://a.invalid"}
+    describe = client.describe_table
+    vended: list[Any] = []
+
+    def on_demand(request: Any) -> Any:
+        response = describe(request)
+        if isinstance(request, dict):
+            vend = request.get("vend_credentials") is True
+        else:
+            vend = getattr(request, "vend_credentials", None) is True
+        if vend:
+            vended.append(request)
+            response.storage_options = {**route, "aws_session_token": "new"}
+        else:
+            response.storage_options = None
+        return response
+
+    monkeypatch.setattr(client, "describe_table", on_demand)
+    handler = compaction._handle_compaction_task
+    worker_routes: list[Any] = []
+
+    def capture_handler(**kwargs: Any) -> Any:
+        worker_routes.append(kwargs["route"])
+        return handler(**kwargs)
+
+    monkeypatch.setattr(compaction, "_handle_compaction_task", capture_handler)
+    reopen = compaction._reopen_for_commit
+    reopen_routes: list[Any] = []
+
+    def capture_reopen(*args: Any) -> lance.LanceDataset:
+        reopen_routes.append(args[4])
+        return reopen(*args)
+
+    monkeypatch.setattr(compaction, "_reopen_for_commit", capture_reopen)
+    result = lr.compact_files(num_workers=1, **args)
+    assert result is not None and result.fragments_removed == 4
+    assert vended
+    assert worker_routes == [route]
+    assert reopen_routes == [route]
+
+
+def test_managed_history_retries_concurrent_catalog_publication(
+    managed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lance_ray._managed import verify_managed_history
+
+    args, client = managed
+    named: dict[str, Any] = dict(namespace_client=client, table_id=["t"])
+    dataset = lance.write_dataset(
+        pa.table({"id": range(8)}), max_rows_per_file=2, **named
+    )
+    previous = client.list_table_versions(
+        ListTableVersionsRequest(id=["t"], descending=True, limit=1)
+    )
+    lance.write_dataset(pa.table({"id": [8]}), mode="append", **named)
+    real_list = client.list_table_versions
+    calls = 0
+
+    def stale_first(request: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        response = real_list(request)
+        if calls == 1:
+            response.versions = previous.versions
+        return response
+
+    monkeypatch.setattr(client, "list_table_versions", stale_first)
+    verify_managed_history(dataset, {"namespace_client": client, "table_id": ["t"]})
+    assert calls == 2
+
+
+def test_managed_replay_watermark_checks_each_version_once(
+    managed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lance_ray._managed import (
+        _check_replay,
+        guard_publication,
+        verify_managed_history,
+    )
+
+    args, client = managed
+    named: dict[str, Any] = dict(namespace_client=client, table_id=["t"])
+    dataset = lance.write_dataset(
+        pa.table({"id": range(8)}), max_rows_per_file=2, **named
+    )
+    lance.write_dataset(pa.table({"id": [8]}), mode="append", **named)
+    lance.write_dataset(pa.table({"id": [9]}), mode="append", **named)
+    namespace = guard_publication({"namespace_client": client, "table_id": ["t"]}, {})
+    lookups: list[int] = []
+    describe_version = client.describe_table_version
+
+    def record(request: Any) -> Any:
+        version = request["version"] if isinstance(request, dict) else request.version
+        lookups.append(version)
+        return describe_version(request)
+
+    monkeypatch.setattr(client, "describe_table_version", record)
+    verify_managed_history(dataset, namespace)
+    assert lookups == [1, 2, 3]
+    lookups.clear()
+    _check_replay(dataset, namespace, None, 3)
+    assert lookups == []
+    lance.write_dataset(pa.table({"id": [10]}), mode="append", **named)
+    lookups.clear()
+    _check_replay(dataset, namespace, None, 4)
+    assert lookups == [4]

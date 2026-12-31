@@ -3,37 +3,139 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import copy
 from typing import Any, NamedTuple
 
 import lance
 from lance.dataset import LanceDataset
-from lance.namespace import DescribeTableVersionRequest, ListTableVersionsRequest
+from lance.namespace import (
+    DescribeTableRequest,
+    DescribeTableVersionRequest,
+    ListTableVersionsRequest,
+)
+
+_ROUTING_SUFFIXES = (
+    "endpoint",
+    "endpoint_url",
+    "endpoint_url_s3",
+    "virtual_hosted_style_request",
+    "virtual_hosted_style",
+    "enable_virtual_host_style",
+    "virtual_host_style",
+    "profile",
+    "region",
+    "revision",
+    "account_name",
+    "use_emulator",
+    "base_url",
+    "use_opendal",
+    "goosefs_master_addr",
+    "root",
+    "proxy",
+    "proxy_url",
+    "proxy_excludes",
+    "proxy_ca_certificate",
+    "allow_http",
+    "allow_invalid_certificates",
+    "addressing_style",
+    "dualstack",
+)
+
+
+def _unscoped_key(key: str) -> str:
+    lower = key.lower()
+    prefix, sep, rest = lower.partition(".")
+    if sep and lower.startswith("base_") and prefix[5:] and rest:
+        return rest
+    return lower
+
+
+def _is_routing_key(key: str) -> bool:
+    scoped = _unscoped_key(key)
+    return scoped.startswith("headers.") or scoped.endswith(_ROUTING_SUFFIXES)
 
 
 def storage_route(options: dict[str, Any] | None) -> dict[str, str]:
     """Bind the storage target while allowing vended credentials to rotate."""
-    routing_keys = (
-        "endpoint",
-        "endpoint_url",
-        "endpoint_url_s3",
-        "virtual_hosted_style_request",
-        "enable_virtual_host_style",
-        "profile",
-        "region",
-        "revision",
-        "account_name",
-        "use_emulator",
-        "base_url",
-        "use_opendal",
-        "goosefs_master_addr",
-        "root",
-    )
     return {
         key: str(value)
         for key, value in (options or {}).items()
-        if key.lower().endswith(routing_keys)
+        if _is_routing_key(key)
     }
+
+
+def _route_values(route: dict[str, str], message: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for key, value in route.items():
+        lower = key.lower()
+        text = str(value)
+        previous = values.get(lower)
+        if previous is not None and previous != text:
+            raise ValueError(message)
+        values[lower] = text
+    return values
+
+
+def _check_route(
+    supplied: dict[str, str], expected: dict[str, str], message: str
+) -> None:
+    expected_values = _route_values(expected, message)
+    supplied_values = _route_values(supplied, message)
+    for key, value in supplied_values.items():
+        if expected_values.get(key) != value:
+            raise ValueError(message)
+
+
+def same_route(left: dict[str, str], right: dict[str, str]) -> bool:
+    message = "Conflicting storage route options"
+    try:
+        return _route_values(left, message) == _route_values(right, message)
+    except ValueError:
+        return False
+
+
+def _merge_routes(
+    base: dict[str, str], extra: dict[str, str], message: str
+) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    seen: dict[str, str] = {}
+    for key, value in [*base.items(), *extra.items()]:
+        lower = key.lower()
+        text = str(value)
+        if lower in seen:
+            if seen[lower] != text:
+                raise ValueError(message)
+            continue
+        seen[lower] = text
+        merged[key] = text
+    return merged
+
+
+def with_storage_route(
+    options: dict[str, str] | None, route: dict[str, str] | None
+) -> dict[str, str]:
+    merged = dict(options or {})
+    if not route:
+        return merged
+    present = {key.lower() for key in merged}
+    for key, value in route.items():
+        if key.lower() not in present:
+            merged[key] = value
+    return merged
+
+
+def _inject_route(response: Any, route: dict[str, str]) -> Any:
+    if response.storage_options is None or not route:
+        return response
+    present = {key.lower() for key in response.storage_options}
+    missing = {key: value for key, value in route.items() if key.lower() not in present}
+    if not missing:
+        return response
+    response = copy(response)
+    response.storage_options = {**response.storage_options, **missing}
+    return response
 
 
 def _check_registration(
@@ -72,13 +174,17 @@ def _vending(request: Any) -> bool:
 
 def _checked_options(response: Any, route: dict[str, str], *, refresh: bool) -> Any:
     supplied = storage_route(response.storage_options)
-    if any(route.get(key) != value for key, value in supplied.items()):
-        raise ValueError("Credential refresh changed the planned storage route")
-    if refresh and route and response.storage_options is not None:
+    expected = route or {}
+    message = (
+        "Credential refresh changed the planned storage route"
+        if refresh
+        else "The managed snapshot storage route changed"
+    )
+    _check_route(supplied, expected, message)
+    if refresh and expected and response.storage_options is not None:
         # Lance resolves each refreshed map per base before overlaying it
         # on initial options. Keep scoped routes without retaining old tokens.
-        response = copy(response)
-        response.storage_options = {**route, **response.storage_options}
+        response = _inject_route(response, expected)
     return response
 
 
@@ -94,20 +200,53 @@ class _WorkerNamespace:
 
     def describe_table(self, request: Any) -> Any:
         response = self._client.describe_table(request)
+        if not self._route:
+            # On-demand vending namespaces can only expose their route when
+            # asked for credentials. Pin the first route they return.
+            self._route = storage_route(response.storage_options)
         return _checked_options(response, self._route, refresh=_vending(request))
 
 
 def guard_worker(
-    namespace: dict[str, Any], options: dict[str, Any] | None
+    namespace: dict[str, Any],
+    options: dict[str, str] | None,
+    route: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if not namespace.get("namespace_client"):
         return namespace
+    bound = dict(route) if route is not None else storage_route(options)
     return {
         **namespace,
-        "namespace_client": _WorkerNamespace(
-            namespace["namespace_client"], storage_route(options)
-        ),
+        "namespace_client": _WorkerNamespace(namespace["namespace_client"], bound),
     }
+
+
+def pin_storage_route(
+    dataset: LanceDataset, namespace: dict[str, Any]
+) -> dict[str, str]:
+    """Pin one storage route for planning, workers, and commit publication."""
+    route = storage_route(
+        {
+            **(dataset.initial_storage_options or {}),
+            **(dataset._storage_options or {}),
+        }
+    )
+    client = namespace.get("namespace_client")
+    table_id = namespace.get("table_id")
+    if client is None or table_id is None:
+        return route
+    response = client.describe_table(
+        DescribeTableRequest(id=table_id, vend_credentials=True)
+    )
+    probed = storage_route(response.storage_options)
+    return _merge_routes(route, probed, "The managed snapshot storage route changed")
+
+
+def snapshot_transaction_id(dataset: LanceDataset) -> str:
+    transaction = dataset.read_transaction(dataset.version)
+    if transaction is None or not transaction.uuid:
+        raise ValueError("Cannot verify the managed snapshot for compaction")
+    return str(transaction.uuid)
 
 
 def _check_replay(
@@ -120,18 +259,26 @@ def _check_replay(
     # the same number can point to different manifests.
     if end <= dataset.version:
         return
+    client = namespace["namespace_client"]
+    checked = dataset.version
+    if isinstance(client, _CommitNamespace) and client._verified_version is not None:
+        checked = max(checked, client._verified_version)
+    if end <= checked:
+        return
     from .utils import with_resolved_uri
 
     uri = with_resolved_uri(dataset).uri
     options = dataset.initial_storage_options
+    physical_route = client._route if isinstance(client, _CommitNamespace) else None
     physical_namespace = guard_worker(
         {
             "namespace_client": namespace["namespace_client"],
             "table_id": namespace["table_id"],
         },
         options,
+        physical_route,
     )
-    for version in range(dataset.version + 1, end + 1):
+    for version in range(checked + 1, end + 1):
         _check_registration(
             namespace["namespace_client"], namespace["table_id"], branch, version
         )
@@ -155,6 +302,8 @@ def _check_replay(
             or catalog.get_version()["timestamp"] != physical.get_version()["timestamp"]
         ):
             raise ValueError("Catalog and storage disagree on the managed snapshot")
+        if isinstance(client, _CommitNamespace):
+            client._verified_version = version
 
 
 class _Plan(NamedTuple):
@@ -163,51 +312,78 @@ class _Plan(NamedTuple):
     timestamp: Any
     route: dict[str, str]
     branch: str | None
+    transaction_id: str
 
 
 class _CommitNamespace:
     """Recheck the snapshot and actual native rebase before forwarding a commit."""
 
-    def __init__(self, client: Any, options: dict[str, str] | None):
+    def __init__(
+        self,
+        client: Any,
+        options: dict[str, str] | None,
+        route: dict[str, str] | None = None,
+    ):
         self._client = client
         self._options = dict(options or {})
-        self._route: dict[str, str] | None = None
+        self._route: dict[str, str] | None = dict(route) if route else None
         self.planned: _Plan | None = None
+        self._verified_version: int | None = None
+        self._opening = 0
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
 
+    @contextmanager
+    def opening(self) -> Iterator[None]:
+        self._opening += 1
+        try:
+            yield
+        finally:
+            self._opening -= 1
+
+    def _ensure_route(self, response: Any) -> dict[str, str]:
+        if self._route is not None:
+            return self._route
+        base = dict(self._options)
+        if self.planned is not None:
+            base.update(self.planned.route)
+        route = storage_route(base)
+        if not route:
+            route = storage_route(response.storage_options)
+        self._route = route
+        return route
+
     def describe_table(self, request: Any) -> Any:
         response = self._client.describe_table(request)
-        if _vending(request):
-            route = self.planned.route if self.planned else self._route
-            return _checked_options(response, route or {}, refresh=True)
-        if self._route is None:
-            # The driver may read data before the first commit is prepared.
-            self._route = storage_route(
-                {**self._options, **(response.storage_options or {})}
-            )
-        return response
+        # Upstream PyLance sets vend_credentials on dataset opens too. Only a
+        # native callback (dict) or a call outside an explicit open is a
+        # credential refresh; opens validate the catalog's returned route
+        # without re-injecting the planned route.
+        refresh = _vending(request) and (not self._opening or isinstance(request, dict))
+        return _checked_options(response, self._ensure_route(response), refresh=refresh)
 
     def create_table_version(self, request: Any) -> Any:
         # The native callback passes a dict, Python callers can use a model.
         fields = request if isinstance(request, dict) else request.model_dump()
         if self.planned is not None:
-            version, uri, timestamp, route, branch = self.planned
+            version, uri, timestamp, route, branch, transaction_id = self.planned
             # Keep catalog lookups on the same client used for registration.
             namespace = {"namespace_client": self, "table_id": fields["id"]}
-            current = lance.dataset(
-                version=version if branch is None else None,
-                storage_options=self._options,
-                **namespace,
-            )
+            with dataset_open(namespace):
+                current = lance.dataset(
+                    version=version if branch is None else None,
+                    storage_options=self._options,
+                    **namespace,
+                )
             if branch is not None:
                 current = current.checkout_version((branch, version))
             if (
                 not current._namespace_client_managed_versioning
                 or current.uri != uri
-                or storage_route(current.initial_storage_options) != route
+                or not same_route(storage_route(current.initial_storage_options), route)
                 or current.get_version()["timestamp"] != timestamp
+                or snapshot_transaction_id(current) != transaction_id
             ):
                 raise ValueError("The managed snapshot changed before publication")
             predecessor = fields["version"] - 1
@@ -217,15 +393,27 @@ class _CommitNamespace:
         return self._client.create_table_version(request)
 
 
+@contextmanager
+def dataset_open(namespace: dict[str, Any]) -> Iterator[None]:
+    client = namespace.get("namespace_client")
+    if isinstance(client, _CommitNamespace):
+        with client.opening():
+            yield
+    else:
+        yield
+
+
 def guard_publication(
-    namespace: dict[str, Any], storage_options: dict[str, str] | None
+    namespace: dict[str, Any],
+    storage_options: dict[str, str] | None,
+    route: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if not namespace.get("namespace_client"):
         return namespace
     return {
         **namespace,
         "namespace_client": _CommitNamespace(
-            namespace["namespace_client"], storage_options
+            namespace["namespace_client"], storage_options, route
         ),
     }
 
@@ -234,10 +422,16 @@ def verify_managed_history(
     dataset: LanceDataset, namespace: dict[str, Any], branch: str | None = None
 ) -> None:
     """Check publication before starting a native commit and at submission."""
-    head = require_published(namespace, dataset.version, branch)
-    # PyLance 15 lists physical versions, even on a managed dataset.
+    # PyLance 15 lists physical versions, even on a managed dataset. Read the
+    # physical head first and re-read the catalog head once when it is ahead:
+    # a concurrent managed commit can expose its manifest before its catalog
+    # version, and that is not an unpublished historical version.
     latest = dataset.versions(descending=True, limit=1)
-    if latest and latest[0]["version"] > head:
+    physical_latest = latest[0]["version"] if latest else dataset.version
+    head = require_published(namespace, dataset.version, branch)
+    if physical_latest > head:
+        head = require_published(namespace, dataset.version, branch)
+    if physical_latest > head:
         raise ValueError("Cannot commit across an unpublished version")
     # Physical replay can already refresh credentials on this client.
     client = namespace["namespace_client"]
@@ -248,5 +442,7 @@ def verify_managed_history(
             dataset.get_version()["timestamp"],
             storage_route(dataset.initial_storage_options),
             branch,
+            snapshot_transaction_id(dataset),
         )
+        client._verified_version = dataset.version
     _check_replay(dataset, namespace, branch, head)

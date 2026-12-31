@@ -17,10 +17,9 @@ logger = logging.getLogger(__name__)
 
 
 def _transaction_id(dataset: lance.LanceDataset) -> str:
-    transaction = dataset.read_transaction(dataset.version)
-    if transaction is None or not transaction.uuid:
-        raise ValueError("Cannot verify the managed snapshot for compaction")
-    return transaction.uuid
+    from ._managed import snapshot_transaction_id
+
+    return snapshot_transaction_id(dataset)
 
 
 def _reopen_for_commit(
@@ -28,31 +27,47 @@ def _reopen_for_commit(
     transaction_id: str,
     namespace: dict[str, Any],
     storage_options: Optional[dict[str, str]],
+    route: Optional[dict[str, str]] = None,
 ) -> lance.LanceDataset:
-    from ._managed import guard_publication, storage_route, verify_managed_history
-
-    # Check the planned version. An append can advance the head, and a
-    # recreated table can reuse both the location and version.
-    namespace = guard_publication(namespace, storage_options)
-    verify_managed_history(dataset, namespace)
-    current = lance.dataset(
-        version=dataset.version,
-        storage_options=storage_options,
-        **namespace,
+    from ._managed import (
+        dataset_open,
+        guard_publication,
+        require_published,
+        same_route,
+        storage_route,
+        verify_managed_history,
     )
+
+    # Check the planned version before the versioned open so a deleted or
+    # unpublished version cannot fall back to a storage manifest.
+    namespace = guard_publication(namespace, storage_options, route)
+    require_published(namespace, dataset.version)
+    with dataset_open(namespace):
+        current = lance.dataset(
+            version=dataset.version,
+            storage_options=storage_options,
+            **namespace,
+        )
     if (
         not current._namespace_client_managed_versioning
         or current.uri != dataset.uri
-        or storage_route(current.initial_storage_options)
-        != storage_route(dataset.initial_storage_options)
-        or storage_route(current._storage_options)
-        != storage_route(dataset._storage_options)
+        or not same_route(
+            storage_route(current.initial_storage_options),
+            storage_route(dataset.initial_storage_options),
+        )
+        or not same_route(
+            storage_route(current._storage_options),
+            storage_route(dataset._storage_options),
+        )
         or current.lance_schema != dataset.lance_schema
         or [f.metadata for f in current.get_fragments()]
         != [f.metadata for f in dataset.get_fragments()]
         or _transaction_id(current) != transaction_id
     ):
         raise ValueError("The managed snapshot changed during compaction")
+    # Run history checks on the reopened handle so expired planning-time
+    # credentials refresh through the guarded namespace client.
+    verify_managed_history(current, namespace)
     return current
 
 
@@ -63,6 +78,7 @@ def _handle_compaction_task(
     namespace_properties: Optional[dict[str, str]] = None,
     table_id: Optional[list[str]] = None,
     managed_versioning: bool = False,
+    route: Optional[dict[str, str]] = None,
 ) -> Callable[[CompactionTask], dict[str, Any]]:
     """
     Create a function to handle compaction task execution for use with Pool.
@@ -88,7 +104,9 @@ def _handle_compaction_task(
             if managed_versioning:
                 from ._managed import guard_worker
 
-                namespace_kwargs = guard_worker(namespace_kwargs, storage_options)
+                namespace_kwargs = guard_worker(
+                    namespace_kwargs, storage_options, route
+                )
             dataset = lance.LanceDataset(
                 dataset_uri,
                 version=task.read_version if managed_versioning else None,
@@ -194,6 +212,17 @@ def compact_files(
         logger.info("No compaction tasks needed")
         return None
 
+    route: Optional[dict[str, str]] = None
+    if transaction_id is not None:
+        from ._managed import pin_storage_route, verify_managed_history
+
+        # Probe the vended route once on the driver so workers and commit
+        # publication share the same pinned storage route.
+        route = pin_storage_route(dataset, namespace)
+        # Fail before workers write rewrite data if the catalog and storage
+        # already disagree or a physical manifest is unpublished.
+        verify_managed_history(dataset, namespace)
+
     # Adjust num_workers if needed
     if num_workers > compaction_plan.num_tasks():
         num_workers = compaction_plan.num_tasks()
@@ -203,18 +232,27 @@ def compact_files(
     pool = Pool(processes=num_workers, ray_remote_args=ray_remote_args)
 
     # Create the task handler function
+    worker_storage_options: Optional[dict[str, str]]
+    if transaction_id is not None:
+        from ._managed import with_storage_route
+
+        worker_storage_options = with_storage_route(
+            {
+                **(dataset.initial_storage_options or {}),
+                **(dataset._storage_options or {}),
+            },
+            route,
+        )
+    else:
+        worker_storage_options = dataset._storage_options
     task_handler = _handle_compaction_task(
         dataset_uri=dataset.uri,
-        storage_options={
-            **(dataset.initial_storage_options or {}),
-            **(dataset._storage_options or {}),
-        }
-        if transaction_id is not None
-        else dataset._storage_options,
+        storage_options=worker_storage_options,
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
         managed_versioning=dataset._namespace_client_managed_versioning,
+        route=route,
     )
 
     # Submit tasks using Pool.map_async
@@ -253,7 +291,7 @@ def compact_files(
     # Step 4: Commit the compaction
     if transaction_id is not None:
         dataset = _reopen_for_commit(
-            dataset, transaction_id, namespace, storage_options
+            dataset, transaction_id, namespace, storage_options, route
         )
     metrics = Compaction.commit(dataset, rewrites, compaction_options)
 
