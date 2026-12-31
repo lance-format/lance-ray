@@ -3,7 +3,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Iterator
 from functools import cached_property, partial
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -394,12 +394,15 @@ class LanceDatasource(Datasource):
                 for data_file in fragment.data_files()
             )
 
-            # Ray 2.48+ no longer has the schema argument...
+            # Ray 2.48+ no longer has the schema argument. On Ray 2.41-2.47 the
+            # fragment schema omits column projection and the metadata columns
+            # (``_rowaddr``/``_fragid``) that the read task appends, so reporting
+            # it makes Ray Data hand out a wrong known schema. Leave it unset
+            # and let Ray infer the schema from the blocks, as on 2.48+.
             if "schema" in inspect.signature(BlockMetadata.__init__).parameters:
-                # TODO(chengsu): Take column projection into consideration for schema.
                 metadata = BlockMetadata(
                     num_rows=num_rows,
-                    schema=fragments[0].schema,  # type: ignore[call-arg]
+                    schema=None,  # type: ignore[call-arg]
                     input_files=input_files,
                     size_bytes=None,
                     exec_stats=None,
@@ -551,12 +554,9 @@ def _read_fragments(
 
         if with_metadata and "_rowaddr" in table.column_names:
             rowaddr_col = table.column("_rowaddr")
-            # pyarrow-stubs has no overload for shifting an array by a
-            # plain Python int, and types the result as a scalar.
-            fragid_values = cast(
-                "pa.ChunkedArray[Any]",
-                pc.cast(pc.shift_right(rowaddr_col, 32), pa.uint64()),
-            )
+            # Keep the shift unsigned: a plain Python int would box as int64
+            # and cast _rowaddr's uint64 values to signed int64.
+            fragid_values = pc.shift_right(rowaddr_col, pa.scalar(32, type=pa.uint64()))
             table = table.append_column("_fragid", fragid_values)
 
         if not with_metadata:
