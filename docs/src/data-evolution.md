@@ -29,7 +29,7 @@ as in PyLance. For a namespace table, supply `namespace_impl`,
 
 ## Reading and backfilling by tag
 
-For tables with REST namespace-managed versioning, pass a tag in
+For tables with namespace-managed versioning, pass a tag in
 `dataset_options={"version": "release"}` to `read_lance` or in
 `read_version="release"` to `add_columns`, `add_columns_from` or
 `merge_columns_from`. The driver asks the namespace for the branch and

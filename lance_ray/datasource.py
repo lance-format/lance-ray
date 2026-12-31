@@ -13,7 +13,7 @@ from ray.data.context import DataContext
 from ray.data.datasource import Datasource
 from ray.data.datasource.datasource import ReadTask
 
-from .utils import array_split, get_namespace_kwargs
+from .utils import array_split, get_namespace_kwargs, has_namespace_params
 
 if TYPE_CHECKING:
     import lance
@@ -51,6 +51,8 @@ class _FragmentSnapshot(NamedTuple):
     table_id: list[str] | None
     managed_versioning: bool
     base_store_params: dict[str, dict[str, Any]] | None
+    route: dict[str, str] | None = None
+    open_route: dict[str, str] | None = None
 
     def open(
         self,
@@ -61,6 +63,8 @@ class _FragmentSnapshot(NamedTuple):
     ) -> lance.LanceDataset:
         import lance
 
+        from ._managed import dataset_open
+
         kwargs = dict(dataset_options or {})
         kwargs.pop("asof", None)
         kwargs.update(
@@ -68,41 +72,43 @@ class _FragmentSnapshot(NamedTuple):
                 self.namespace_impl, self.namespace_properties, self.table_id
             )
         )
-        named_snapshot = self.namespace_impl and (
-            self.managed_versioning or self.branch is not None
-        )
-        if self.namespace_impl:
+        has_ns = has_namespace_params(self.namespace_impl, self.table_id)
+        named_snapshot = has_ns and (self.managed_versioning or self.branch is not None)
+        if has_ns:
             from ._managed import guard_worker
 
-            kwargs = guard_worker(kwargs, self.storage_options)
+            kwargs = guard_worker(
+                kwargs, self.storage_options, self.route, self.open_route
+            )
         if for_commit and self.managed_versioning:
             from ._managed import guard_publication
 
-            kwargs = guard_publication(kwargs, self.caller_options)
+            kwargs = guard_publication(kwargs, self.caller_options, self.route)
         kwargs["storage_options"] = (
             self.caller_options if named_snapshot else self.storage_options
         )
         if self.base_store_params:
             kwargs["base_store_params"] = self.base_store_params
-        if self.branch is None and not self.managed_versioning:
-            kwargs.update(
-                uri=self.uri,
-                version=self.version,
-                serialized_manifest=manifest,
-                namespace_client_managed_versioning=self.managed_versioning,
-            )
-            return lance.LanceDataset(**kwargs)
-        if not self.namespace_impl:
-            kwargs["uri"] = self.uri
-        if self.branch is None:
-            kwargs["version"] = self.version
-            planned = lance.dataset(**kwargs)
-        else:
-            # The namespace client is bound to the table root, including when
-            # the tag points into a branch with its own version numbers.
-            kwargs.pop("version", None)
-            root = lance.dataset(**kwargs)
-            planned = root.checkout_version((self.branch, self.version))
+        with dataset_open(kwargs):
+            if self.branch is None and not self.managed_versioning:
+                kwargs.update(
+                    uri=self.uri,
+                    version=self.version,
+                    serialized_manifest=manifest,
+                    namespace_client_managed_versioning=self.managed_versioning,
+                )
+                return lance.LanceDataset(**kwargs)
+            if not has_ns:
+                kwargs["uri"] = self.uri
+            if self.branch is None:
+                kwargs["version"] = self.version
+                planned = lance.dataset(**kwargs)
+            else:
+                # The namespace client is bound to the table root, including when
+                # the tag points into a branch with its own version numbers.
+                kwargs.pop("version", None)
+                root = lance.dataset(**kwargs)
+                planned = root.checkout_version((self.branch, self.version))
         # A recreated table or branch can reuse the same name and version.
         if (
             planned.uri != self.uri
@@ -112,13 +118,17 @@ class _FragmentSnapshot(NamedTuple):
         ):
             raise ValueError("The table or branch snapshot changed after planning")
         if named_snapshot:
-            from ._managed import storage_route, verify_managed_history
+            from ._managed import same_route, storage_route, verify_managed_history
 
             options = {
                 **(planned.initial_storage_options or {}),
                 **(planned._storage_options or {}),
             }
-            if storage_route(options) != storage_route(self.storage_options):
+            # Compare the non-vending open route only: the vended refresh
+            # route never re-injects keys a dataset open dropped.
+            if not same_route(
+                storage_route(options), storage_route(self.storage_options)
+            ):
                 raise ValueError("The managed storage route changed after planning")
             if for_commit and self.managed_versioning:
                 verify_managed_history(planned, kwargs, self.branch)
@@ -144,7 +154,8 @@ def _plan_fragment_snapshot(
     kwargs = dict(dataset_options or {})
     kwargs.update(uri=uri, storage_options=storage_options)
     namespace = get_namespace_kwargs(namespace_impl, namespace_properties, table_id)
-    if namespace_impl:
+    has_ns = has_namespace_params(namespace_impl, table_id)
+    if has_ns:
         from ._managed import guard_publication
 
         # Both tag resolution and an unmanaged commit can refresh the
@@ -155,31 +166,33 @@ def _plan_fragment_snapshot(
         kwargs["base_store_params"] = base_store_params
     version = kwargs.get("version")
     branch = None
-    if isinstance(version, str):
-        from lance.namespace import RestNamespace
-        from lance_namespace import GetTableTagVersionRequest
+    from ._managed import dataset_open
 
-        kwargs.pop("version")
-        kwargs.pop("asof", None)
-        root = lance.dataset(**kwargs)
-        client = namespace.get("namespace_client")
-        if root._namespace_client_managed_versioning and isinstance(
-            client, RestNamespace
-        ):
-            # Storage may have no such tag, or point it at a different branch.
-            ref = client.get_table_tag_version(
-                GetTableTagVersionRequest(id=table_id, tag=version)
-            )
-            branch, resolved_version = ref.branch, ref.version
+    with dataset_open(kwargs):
+        if isinstance(version, str):
+            from lance_namespace import GetTableTagVersionRequest
+
+            kwargs.pop("version")
+            kwargs.pop("asof", None)
+            root = lance.dataset(**kwargs)
+            client = namespace.get("namespace_client")
+            if root._namespace_client_managed_versioning and client is not None:
+                # Every managed namespace resolves tags through the catalog, not
+                # only REST: storage may have no such tag, or point it at a
+                # different branch.
+                ref = client.get_table_tag_version(
+                    GetTableTagVersionRequest(id=table_id, tag=version)
+                )
+                branch, resolved_version = ref.branch, ref.version
+            else:
+                tag = root.tags.get(version)
+                branch, resolved_version = tag["branch"], tag["version"]
+            # A table's location may itself point to a branch. A tag on main
+            # must stay distinguishable from a version relative to that location.
+            branch = branch or "main"
+            planned = root.checkout_version((branch, resolved_version))
         else:
-            tag = root.tags.get(version)
-            branch, resolved_version = tag["branch"], tag["version"]
-        # A table's location may itself point to a branch. A tag on main
-        # must stay distinguishable from a version relative to that location.
-        branch = branch or "main"
-        planned = root.checkout_version((branch, resolved_version))
-    else:
-        planned = lance.dataset(**kwargs)
+            planned = lance.dataset(**kwargs)
     if planned._namespace_client_managed_versioning:
         from ._managed import require_published
 
@@ -190,6 +203,16 @@ def _plan_fragment_snapshot(
         **(planned.initial_storage_options or {}),
         **(planned._storage_options or {}),
     }
+    route = None
+    open_route = None
+    if has_ns:
+        from ._managed import pin_storage_route
+
+        # A single vend_credentials probe seeds the refresh route shared by
+        # workers and publication; opens keep their own non-vending route.
+        route = pin_storage_route(planned, namespace)
+        learned = getattr(kwargs.get("namespace_client"), "_open_route", None)
+        open_route = dict(learned) if learned is not None else None
     verify = branch is not None or planned._namespace_client_managed_versioning
     return planned, _FragmentSnapshot(
         planned.uri,
@@ -197,13 +220,15 @@ def _plan_fragment_snapshot(
         branch,
         _snapshot_transaction(planned) if verify else None,
         _snapshot_timestamp(planned) if verify else None,
-        options if namespace_impl else options or None,
+        options if has_ns else options or None,
         storage_options,
         namespace_impl,
         namespace_properties,
         table_id,
         planned._namespace_client_managed_versioning,
         base_store_params,
+        route,
+        open_route,
     )
 
 

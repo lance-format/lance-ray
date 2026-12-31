@@ -95,8 +95,17 @@ def test_backfill_keeps_namespace_provider_without_initial_options(
 
     def vend(request: Any) -> Any:
         response = describe(request)
+        # Native callbacks pass a dict; Python callers pass a request model.
+        vending = (
+            request["vend_credentials"]
+            if isinstance(request, dict)
+            else request.vend_credentials
+        )
+        # This catalog vends its cloud routing key only on demand.
         response.storage_options = (
-            {"token": "new"} if getattr(request, "vend_credentials", False) else None
+            {"aws_region": "us-east-1", "token": "new"}
+            if vending
+            else {"token": "old", "expires_at_millis": "1"}
         )
         return response
 
@@ -104,25 +113,37 @@ def test_backfill_keeps_namespace_provider_without_initial_options(
     source = LanceDatasource(**args)
     assert source.lance_dataset.storage_options_accessor.has_provider()
     snapshot = source.fragment_snapshot
-    assert snapshot.open().storage_options_accessor.has_provider()
+    worker = snapshot.open()
+    assert worker.storage_options_accessor.has_provider()
+    refreshed = worker.latest_storage_options()
+    assert refreshed is not None
+    assert refreshed["aws_region"] == "us-east-1"
+    assert refreshed["token"] == "new"
     assert snapshot.open(for_commit=True).storage_options_accessor.has_provider()
+    lr.add_columns(transform={"extra": "id + 1"}, concurrency=2, **args)
+    assert _reader(args).to_table()["extra"].to_pylist() == list(range(1, 9))
 
 
+@pytest.mark.parametrize("vending_open", [False, True])
 @pytest.mark.parametrize("change", ["rotate", "replace", "remove"])
 def test_managed_worker_rechecks_storage_route(
-    managed: Any, monkeypatch: pytest.MonkeyPatch, change: str
+    managed: Any, monkeypatch: pytest.MonkeyPatch, change: str, vending_open: bool
 ) -> None:
     args, client, _ = managed
     describe = client.describe_table
     options = {"aws_endpoint": "https://a.invalid", "aws_session_token": "old"}
 
     def describe_with_route(request: Any) -> Any:
+        if vending_open and not isinstance(request, dict):
+            # Upstream PyLance main also vends credentials on dataset opens.
+            request.vend_credentials = True
         response = describe(request)
         response.storage_options = dict(options)
         return response
 
     monkeypatch.setattr(client, "describe_table", describe_with_route)
     snapshot = LanceDatasource(**args).fragment_snapshot
+    assert snapshot.open_route == {"aws_endpoint": "https://a.invalid"}
     options["aws_session_token"] = "new"
     if change == "rotate":
         assert snapshot.open().count_rows() == 8
@@ -167,7 +188,9 @@ def test_managed_merge_rejects_divergent_rebase(
     monkeypatch.setattr(
         lance.LanceDataset, "commit", staticmethod(delete_before_commit)
     )
-    with pytest.raises(OSError):
+    # The guard refuses the divergent rebase before publication; the caller
+    # sees that ValueError, not PyLance's ambiguous unknown-commit OSError.
+    with pytest.raises(ValueError, match="Catalog and storage disagree"):
         lr.add_columns(transform={"extra": "id + 1"}, concurrency=2, **args)
     assert client.retrieve_ops_metrics()["create_table_version"] == 2
 
@@ -653,3 +676,144 @@ def test_branch_uri_merge_retry_preserves_snapshot(
         )
     assert lance.dataset(main.uri).to_table().equals(pa.table({"id": [0, 1, 2, 3, 80]}))
     assert lance.dataset(branch.uri).to_table().equals(expected)
+
+
+def test_managed_main_tag_passes_none_branch_to_version_rpcs(
+    managed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args, client, original = managed
+    original.tags.create("release", original.version)
+    branches: list[Any] = []
+    list_versions = client.list_table_versions
+    describe_version = client.describe_table_version
+
+    def branch_of(request: Any) -> Any:
+        if isinstance(request, dict):
+            return request.get("branch")
+        return getattr(request, "branch", None)
+
+    def record_list(request: Any) -> Any:
+        branches.append(branch_of(request))
+        return list_versions(request)
+
+    def record_describe(request: Any) -> Any:
+        branches.append(branch_of(request))
+        return describe_version(request)
+
+    monkeypatch.setattr(client, "list_table_versions", record_list)
+    monkeypatch.setattr(client, "describe_table_version", record_describe)
+    lr.add_columns(
+        transform={"extra": "id + 1"}, read_version="release", concurrency=2, **args
+    )
+    # A main-branch tag checks out as "main" but the namespace API omits branch.
+    assert branches
+    assert set(branches) == {None}
+    assert _reader(args).to_table()["extra"].to_pylist() == list(range(1, 9))
+
+
+def test_non_rest_managed_tag_resolves_through_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    props = {"root": str(tmp_path), "table_version_tracking_enabled": "true"}
+    client = utils.get_or_create_namespace("dir", props)
+    assert client is not None
+    ds = lance.write_dataset(
+        pa.table({"id": range(4)}), namespace_client=client, table_id=["t"]
+    )
+    assert ds._namespace_client_managed_versioning
+    ds.tags.create("release", 1)
+    resolve = Mock(return_value=ln.GetTableTagVersionResponse(branch=None, version=1))
+    monkeypatch.setattr(client, "get_table_tag_version", resolve, raising=False)
+    rows = lr.read_lance(
+        namespace_impl="dir",
+        namespace_properties=props,
+        table_id=["t"],
+        dataset_options={"version": "release"},
+    )
+    assert [row["id"] for row in rows.take_all()] == list(range(4))
+    # A managed non-REST namespace must not fall back to object-storage tags.
+    resolve.assert_called_once_with(
+        ln.GetTableTagVersionRequest(id=["t"], tag="release")
+    )
+
+
+def test_uri_namespace_without_table_id_opens_tagged_workers(tmp_path: Path) -> None:
+    props = {"root": str(tmp_path)}
+    client = utils.get_or_create_namespace("dir", props)
+    assert client is not None
+    ds = lance.write_dataset(
+        pa.table({"id": [1]}), namespace_client=client, table_id=["t"]
+    )
+    ds.tags.create("chosen", 1)
+    # validate_uri_or_namespace allows uri with namespace_impl and no table_id.
+    lr.add_columns(
+        uri=ds.uri,
+        namespace_impl="dir",
+        namespace_properties=props,
+        transform={"extra": "id + 100"},
+        read_version="chosen",
+        concurrency=2,
+    )
+    assert lance.dataset(ds.uri).to_table()["extra"].to_pylist() == [101]
+
+
+def _retry_snapshot(dataset: lance.LanceDataset) -> Any:
+    from lance_ray.datasource import _FragmentSnapshot
+
+    return _FragmentSnapshot(
+        dataset.uri,
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+        None,
+    )
+
+
+def test_commit_columns_retries_historical_read_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds = lance.write_dataset(pa.table({"id": range(4)}), tmp_path / "t")
+    ds.update_config({"batch_size": "1000"})
+    assert ds.latest_version == 2
+    attempts = 0
+
+    def fail_once(*args: Any, **kwargs: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("transient commit failure")
+
+    monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(fail_once))
+    monkeypatch.setattr(io, "_COMMIT_RETRY_DELAY_S", 0)
+    snapshot = _retry_snapshot(ds)
+    io._commit_columns(ds, Mock(), snapshot, retry=True)
+    # The head never moved, so a historical read_version stays retryable.
+    assert attempts == 2
+
+
+def test_commit_columns_probe_failure_keeps_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import PropertyMock
+
+    ds = lance.write_dataset(pa.table({"id": range(4)}), tmp_path / "t")
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError("transient commit failure")
+
+    monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(fail))
+    monkeypatch.setattr(io, "_COMMIT_RETRY_DELAY_S", 0)
+    monkeypatch.setattr(
+        lance.LanceDataset,
+        "latest_version",
+        PropertyMock(side_effect=[2, OSError("probe failed"), OSError("probe failed")]),
+    )
+    with pytest.raises(OSError, match="transient commit failure"):
+        io._commit_columns(ds, Mock(), _retry_snapshot(ds), retry=True)

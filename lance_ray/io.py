@@ -12,6 +12,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import ray
 from lance.blob import BlobType
+from lance.commit import CommitConflictError
 from lance.dataset import LanceDataset, LanceOperation
 from lance.fragment import LanceFragment
 from lance.udf import BatchUDF
@@ -759,6 +760,9 @@ def _commit_columns(
 ) -> None:
     # A managed commit can report a lost response after publication.
     attempts = _COMMIT_MAX_RETRIES if retry and not snapshot.managed_versioning else 1
+    # Compare against the head observed before the loop, not the read snapshot:
+    # a historical read_version or tag stays retryable while nothing else commits.
+    initial_latest = dataset.latest_version if attempts > 1 else None
     for attempt in range(attempts):
         destination = dataset
         if snapshot.transaction_id is not None:
@@ -771,20 +775,31 @@ def _commit_columns(
                 raise ValueError("The table or branch snapshot changed after planning")
             # Tagged namespace handles also need the guarded provider when
             # the object store owns versioning. Keep the original for retries.
-            if snapshot.namespace_impl:
+            if has_namespace_params(snapshot.namespace_impl, snapshot.table_id):
                 destination = current
         try:
             LanceDataset.commit(destination, op, read_version=snapshot.version)
             return
-        except Exception:
+        except Exception as exc:
+            # A guard that refused publication before forwarding must surface
+            # its own error instead of PyLance's unknown-commit OSError.
+            guard = getattr(destination, "_namespace_client", None)
+            error = getattr(guard, "error", None)
+            if error is not None:
+                raise error from exc
             # A delete can change the deletion vector without changing fragment
             # IDs. Never replay the staged merge against a newer snapshot.
-            if (
-                attempt == attempts - 1
-                or destination.latest_version != snapshot.version
-            ):
+            if attempt == attempts - 1 or isinstance(exc, CommitConflictError):
                 raise
             time.sleep(_COMMIT_RETRY_DELAY_S * (2**attempt))
+            # Probe after the backoff: latest_version is an uncached listing
+            # whose own transient failure must not replace the commit error.
+            try:
+                latest = destination.latest_version
+            except Exception:
+                raise exc from None
+            if latest != initial_latest:
+                raise
 
 
 @ray.remote
