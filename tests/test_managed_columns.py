@@ -125,6 +125,44 @@ def test_backfill_keeps_namespace_provider_without_initial_options(
 
 
 @pytest.mark.parametrize("vending_open", [False, True])
+def test_planning_merges_caller_and_catalog_routes(
+    managed: Any, monkeypatch: pytest.MonkeyPatch, vending_open: bool
+) -> None:
+    args, client, _ = managed
+    describe = client.describe_table
+    catalog = {
+        "aws_region": "us-east-1",
+        "aws_endpoint": "https://a.invalid",
+        "aws_session_token": "old",
+    }
+
+    def describe_with_route(request: Any) -> Any:
+        if vending_open and not isinstance(request, dict):
+            request.vend_credentials = True
+        response = describe(request)
+        response.storage_options = dict(catalog)
+        return response
+
+    monkeypatch.setattr(client, "describe_table", describe_with_route)
+    snapshot = LanceDatasource(
+        **args, storage_options={"allow_http": "true"}
+    ).fragment_snapshot
+    assert snapshot.open_route == {
+        "aws_region": "us-east-1",
+        "aws_endpoint": "https://a.invalid",
+    }
+    assert snapshot.route == {
+        "allow_http": "true",
+        "aws_region": "us-east-1",
+        "aws_endpoint": "https://a.invalid",
+    }
+
+    catalog["aws_endpoint"] = "https://b.invalid"
+    with pytest.raises(ValueError, match="storage route"):
+        snapshot.open()
+
+
+@pytest.mark.parametrize("vending_open", [False, True])
 @pytest.mark.parametrize("change", ["rotate", "replace", "remove"])
 def test_managed_worker_rechecks_storage_route(
     managed: Any, monkeypatch: pytest.MonkeyPatch, change: str, vending_open: bool

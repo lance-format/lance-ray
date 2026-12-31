@@ -391,6 +391,10 @@ class _CommitNamespace:
         base = dict(self._options)
         if self.planned is not None:
             base.update(self.planned.route)
+        elif self._route is None:
+            # Before planning pins a route, learn the caller and catalog union.
+            # Catalog values win, matching the dataset's storage-option order.
+            base.update(response.storage_options or {})
         route = storage_route(base)
         if not route:
             route = storage_route(response.storage_options)
