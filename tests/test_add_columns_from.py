@@ -331,11 +331,11 @@ class TestAddColumnsFrom:
                 }
                 return self
 
-        planned = object()
+        planned, snapshot = object(), object()
 
         def fake_source(*args: Any, **kwargs: Any) -> SimpleNamespace:
             calls["source"] = {"args": args, "kwargs": kwargs}
-            return SimpleNamespace(lance_dataset=planned)
+            return SimpleNamespace(lance_dataset=planned, fragment_snapshot=snapshot)
 
         def fake_merge_columns_from(*args: Any, **kwargs: Any) -> None:
             calls["merge_columns_from"] = {"args": args, "kwargs": kwargs}
@@ -367,10 +367,8 @@ class TestAddColumnsFrom:
         assert read_kwargs["storage_options"] == {"region": "us-east-1"}
         assert read_kwargs["with_metadata"] is True
 
-        merge_kwargs = calls["merge_columns_from"]["kwargs"]
         assert calls["merge_columns_from"]["args"][0] is planned
-        assert merge_kwargs["namespace_impl"] == "rest"
-        assert merge_kwargs["table_id"] == ["lance_catalog", "sales", "orders"]
+        assert calls["merge_columns_from"]["args"][1] is snapshot
 
     def test_uri_and_namespace_are_mutually_exclusive(self) -> None:
         def add_double(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:

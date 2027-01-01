@@ -3,6 +3,7 @@ I/O operations for Lance-Ray integration.
 """
 
 import pickle
+import time
 from collections.abc import Callable, Iterator
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
@@ -11,6 +12,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import ray
 from lance.blob import BlobType
+from lance.commit import CommitConflictError
 from lance.dataset import LanceDataset, LanceOperation
 from lance.fragment import LanceFragment
 from lance.udf import BatchUDF
@@ -18,7 +20,7 @@ from ray.data import Dataset, read_datasource
 from ray.util.multiprocessing import Pool
 
 from .datasink import LanceDatasink
-from .datasource import LanceDatasource
+from .datasource import LanceDatasource, _FragmentSnapshot, _plan_fragment_snapshot
 from .fragment import prepare_fragment_write_options
 from .utils import (
     APPEND_URI_NAMESPACE_CONFLICT,
@@ -27,7 +29,6 @@ from .utils import (
     has_namespace_params,
     materialize_initial_bases,
     normalize_initial_bases,
-    resolve_namespace_table,
     resolve_namespace_table_details,
     validate_uri_or_namespace,
     with_resolved_uri,
@@ -596,16 +597,11 @@ def _blob_transform_reader(
 
 
 def _handle_fragment(
-    uri: str,
+    snapshot: _FragmentSnapshot,
     transform: "TransformType",
     read_columns: Optional[list[str]] = None,
     batch_size: Optional[int] = None,
     reader_schema: Optional[pa.Schema] = None,
-    read_version: Optional[int | str] = None,
-    storage_options: Optional[dict[str, Any]] = None,
-    namespace_impl: Optional[str] = None,
-    namespace_properties: Optional[dict[str, str]] = None,
-    table_id: Optional[list[str]] = None,
     read_blob_payloads: bool = False,
 ) -> Callable[[int], tuple[bytes, bytes]]:
     """
@@ -613,19 +609,10 @@ def _handle_fragment(
     """
 
     def func(fragment_id: int) -> tuple[bytes, bytes]:
-        namespace_kwargs = get_namespace_kwargs(
-            namespace_impl, namespace_properties, table_id
-        )
-
-        lance_ds = LanceDataset(
-            uri=uri,
-            storage_options=storage_options,
-            version=read_version,
-            **namespace_kwargs,
-        )
+        lance_ds = snapshot.open()
         fragment = lance_ds.get_fragment(fragment_id)
         if fragment is None:
-            raise ValueError(f"Fragment {fragment_id} does not exist in {uri}")
+            raise ValueError(f"Fragment {fragment_id} not found in the target dataset")
         values = transform
         if read_blob_payloads and callable(transform):
             values = _blob_transform_reader(
@@ -703,43 +690,26 @@ def add_columns(
     """
     validate_uri_or_namespace(uri, namespace_impl, table_id)
 
-    uri, storage_options = resolve_namespace_table(
+    lance_ds, snapshot = _plan_fragment_snapshot(
         uri,
         storage_options,
         namespace_impl,
         namespace_properties,
         table_id,
-    )
-
-    namespace_kwargs = get_namespace_kwargs(
-        namespace_impl, namespace_properties, table_id
-    )
-
-    lance_ds = LanceDataset(
-        uri=uri,
-        storage_options=storage_options,
-        version=read_version,
-        **namespace_kwargs,
+        dataset_options={"version": read_version},
     )
     fragment_ids = [f.metadata.id for f in lance_ds.get_fragments()]
-    if isinstance(read_version, str):
-        uri = with_resolved_uri(lance_ds).uri
     read_blob_payloads = callable(transform) and _projects_blob_v2(
         lance_ds, read_columns
     )
     pool = Pool(processes=concurrency, ray_remote_args=ray_remote_args)
     rst_futures = pool.map_async(
         _handle_fragment(
-            uri,
+            snapshot,
             transform,
             read_columns,
             batch_size,
             reader_schema,
-            lance_ds.version,
-            storage_options,
-            namespace_impl,
-            namespace_properties,
-            table_id,
             read_blob_payloads=read_blob_payloads,
         ),
         fragment_ids,
@@ -768,13 +738,7 @@ def add_columns(
     if new_schema is None:
         raise ValueError("No schema for new fragment found")
     op = LanceOperation.Merge(commit_messages, new_schema)
-    lance_ds.commit(
-        uri,
-        op,
-        read_version=lance_ds.version,
-        storage_options=storage_options,
-        **namespace_kwargs,
-    )
+    _commit_columns(lance_ds, op, snapshot)
 
 
 def _derive_fragid_from_rowaddr(batch: pa.Table) -> pa.Table:
@@ -786,75 +750,75 @@ _COMMIT_MAX_RETRIES = 3
 _COMMIT_RETRY_DELAY_S = 1.0
 
 
-def _commit_with_retry(
-    uri: str,
+def _commit_columns(
+    dataset: LanceDataset,
     op: LanceOperation.Merge,
-    read_version: int,
-    storage_options: dict[str, str],
-    namespace_kwargs: dict[str, Any],
-    original_fragments: set[int],
+    snapshot: _FragmentSnapshot,
+    *,
+    retry: bool = False,
 ) -> None:
-    last_exc = None
-    for attempt in range(_COMMIT_MAX_RETRIES):
+    # A managed commit can report a lost response after publication.
+    attempts = _COMMIT_MAX_RETRIES if retry and not snapshot.managed_versioning else 1
+    # Compare against the head observed before the loop, not the read snapshot:
+    # a historical read_version or tag stays retryable while nothing else commits.
+    initial_latest = dataset.latest_version if attempts > 1 else None
+    for attempt in range(attempts):
+        destination = dataset
+        if snapshot.transaction_id is not None:
+            # The transaction can be read from a replaced manifest path.
+            # Compare the files and deletion vectors from the original handle.
+            current = snapshot.open(for_commit=True)
+            if [f.metadata for f in current.get_fragments()] != [
+                f.metadata for f in dataset.get_fragments()
+            ]:
+                raise ValueError("The table or branch snapshot changed after planning")
+            # Tagged namespace handles also need the guarded provider when
+            # the object store owns versioning. Keep the original for retries.
+            if has_namespace_params(snapshot.namespace_impl, snapshot.table_id):
+                destination = current
         try:
-            LanceDataset.commit(
-                uri,
-                op,
-                read_version=read_version,
-                storage_options=storage_options,
-                **namespace_kwargs,
-            )
+            LanceDataset.commit(destination, op, read_version=snapshot.version)
             return
         except Exception as exc:
-            last_exc = exc
-            if attempt < _COMMIT_MAX_RETRIES - 1:
-                import time
-
-                time.sleep(_COMMIT_RETRY_DELAY_S * (2**attempt))
-                try:
-                    current_ds = LanceDataset(
-                        uri=uri, storage_options=storage_options, **namespace_kwargs
-                    )
-                    current_fragments = {
-                        f.metadata.id for f in current_ds.get_fragments()
-                    }
-                    if current_fragments != original_fragments:
-                        raise ValueError(
-                            f"Concurrent write detected: fragment set changed from "
-                            f"{sorted(original_fragments)} to {sorted(current_fragments)}. "
-                            f"Cannot safely retry commit."
-                        ) from exc
-                except ValueError:
-                    raise
-                except Exception:
-                    pass
-    if last_exc is None:  # pragma: no cover - the loop always sets it
-        raise RuntimeError("Commit failed without raising an exception")
-    raise last_exc
+            # A guard that refused publication before forwarding must surface
+            # its own error instead of PyLance's unknown-commit OSError.
+            guard = getattr(destination, "_namespace_client", None)
+            error = getattr(guard, "error", None)
+            # Only PyLance's unknown-commit wrapper loses the guard's error.
+            # A real conflict or a staging failure must keep its own exception.
+            if (
+                error is not None
+                and isinstance(exc, OSError)
+                and not isinstance(exc, CommitConflictError)
+                and "Commit result for version" in str(exc)
+            ):
+                raise error from exc
+            # A delete can change the deletion vector without changing fragment
+            # IDs. Never replay the staged merge against a newer snapshot.
+            if attempt == attempts - 1 or isinstance(exc, CommitConflictError):
+                raise
+            time.sleep(_COMMIT_RETRY_DELAY_S * (2**attempt))
+            # Probe after the backoff: latest_version is an uncached listing
+            # whose own transient failure must not replace the commit error.
+            try:
+                latest = destination.latest_version
+            except Exception:
+                raise exc from None
+            if latest != initial_latest:
+                raise
 
 
 @ray.remote
 def _fill_null_fragment(
-    uri: str,
-    storage_options: dict[str, str],
-    read_version: int,
-    namespace_impl: str | None,
-    namespace_properties: dict[str, str] | None,
-    table_id: list[str] | None,
+    snapshot: _FragmentSnapshot,
     frag_id: int,
     null_udf: BatchUDF,
     batch_size: int,
 ) -> tuple[Any, Any]:
-    ns_kwargs = get_namespace_kwargs(namespace_impl, namespace_properties, table_id)
-    local_ds = LanceDataset(
-        uri=uri,
-        storage_options=storage_options,
-        version=read_version,
-        **ns_kwargs,
-    )
+    local_ds = snapshot.open()
     fragment = local_ds.get_fragment(frag_id)
     if fragment is None:
-        raise ValueError(f"Fragment {frag_id} not found in Lance dataset at {uri}")
+        raise ValueError(f"Fragment {frag_id} not found in the target dataset")
     return cast(
         "tuple[Any, Any]",
         fragment.merge_columns(null_udf, columns=None, batch_size=batch_size),
@@ -933,6 +897,7 @@ def add_columns_from(
         with_metadata=True,
     )
     planned = source.lance_dataset
+    snapshot = source.fragment_snapshot
     ray_ds = cast(
         Dataset, read_datasource(source, ray_remote_args=ray_remote_args or {})
     )
@@ -992,11 +957,9 @@ def add_columns_from(
 
     _merge_columns_from(
         planned,
+        snapshot,
         ray_ds,
         ray_remote_args=ray_remote_args,
-        namespace_impl=namespace_impl,
-        namespace_properties=namespace_properties,
-        table_id=table_id,
         batch_size=batch_size,
         require_full_coverage=True,
     )
@@ -1061,47 +1024,27 @@ def merge_columns_from(
 
     validate_uri_or_namespace(uri, namespace_impl, table_id)
 
-    uri, storage_options = resolve_namespace_table(
+    planned, snapshot = _plan_fragment_snapshot(
         uri,
         storage_options,
         namespace_impl,
         namespace_properties,
         table_id,
-    )
-    namespace_kwargs = get_namespace_kwargs(
-        namespace_impl, namespace_properties, table_id
-    )
-
-    lance_ds = LanceDataset(
-        uri=uri,
-        storage_options=storage_options,
-        version=read_version,
-        **namespace_kwargs,
+        dataset_options={"version": read_version},
     )
     _merge_columns_from(
-        with_resolved_uri(lance_ds) if isinstance(read_version, str) else lance_ds,
-        ds,
-        ray_remote_args,
-        namespace_impl,
-        namespace_properties,
-        table_id,
-        batch_size,
-        require_full_coverage,
+        planned, snapshot, ds, ray_remote_args, batch_size, require_full_coverage
     )
 
 
 def _merge_columns_from(
     lance_ds: LanceDataset,
+    snapshot: _FragmentSnapshot,
     ds: Dataset,
     ray_remote_args: Optional[dict[str, Any]],
-    namespace_impl: Optional[str],
-    namespace_properties: Optional[dict[str, str]],
-    table_id: Optional[list[str]],
     batch_size: int,
     require_full_coverage: bool,
 ) -> None:
-    uri = lance_ds.uri
-    storage_options = lance_ds.initial_storage_options or {}
     ray_schema = ds.schema()
     if "_rowaddr" not in ray_schema.names:
         raise ValueError(
@@ -1118,8 +1061,6 @@ def _merge_columns_from(
 
     pa_schema = ray_schema.base_schema
 
-    resolved_read_version = lance_ds.version
-
     original_columns = set(lance_ds.schema.names)
     metadata_columns = {"_rowaddr", "_fragid", "_rowid"}
     new_columns = [
@@ -1133,12 +1074,6 @@ def _merge_columns_from(
     fragments_in_lance = {f.metadata.id for f in lance_ds.get_fragments()}
 
     # Capture closure variables for worker tasks.
-    _uri = uri
-    _storage_options = storage_options
-    _namespace_impl = namespace_impl
-    _namespace_properties = namespace_properties
-    _table_id = table_id
-    _read_version = resolved_read_version
     _new_columns = list(new_columns)
     _batch_size = batch_size
 
@@ -1161,18 +1096,10 @@ def _merge_columns_from(
         sorted_group = group.take(order)
         new_data = sorted_group.select(_new_columns).combine_chunks()
 
-        local_ns_kwargs = get_namespace_kwargs(
-            _namespace_impl, _namespace_properties, _table_id
-        )
-        local_ds = LanceDataset(
-            uri=_uri,
-            storage_options=_storage_options,
-            version=_read_version,
-            **local_ns_kwargs,
-        )
+        local_ds = snapshot.open()
         fragment = local_ds.get_fragment(frag_id)
         if fragment is None:
-            raise ValueError(f"Fragment {frag_id} not found in Lance dataset at {_uri}")
+            raise ValueError(f"Fragment {frag_id} not found in the target dataset")
 
         frag_row_count = fragment.metadata.num_rows
         new_data_schema = new_data.schema
@@ -1235,10 +1162,7 @@ def _merge_columns_from(
     for row in rows:
         frag_id = int(row["frag_id"])
         if frag_id not in fragments_in_lance:
-            raise ValueError(
-                f"_fragid {frag_id} from input Dataset is not present in the "
-                f"Lance dataset at {uri}"
-            )
+            raise ValueError(f"_fragid {frag_id} not found in the target dataset")
         if frag_id in seen_frag_ids:
             raise ValueError(
                 f"Duplicate _fragid {frag_id} encountered in map_groups output"
@@ -1288,12 +1212,7 @@ def _merge_columns_from(
             null_results = ray.get(
                 [
                     _fill_null_fragment.remote(
-                        uri,
-                        storage_options,
-                        resolved_read_version,
-                        namespace_impl,
-                        namespace_properties,
-                        table_id,
+                        snapshot,
                         fid,
                         null_udf,
                         batch_size,
@@ -1310,16 +1229,7 @@ def _merge_columns_from(
         raise ValueError("No fragments were processed")
 
     op = LanceOperation.Merge(commit_messages, new_schema)
-    _commit_with_retry(
-        uri=uri,
-        op=op,
-        read_version=resolved_read_version,
-        storage_options=storage_options,
-        namespace_kwargs=get_namespace_kwargs(
-            namespace_impl, namespace_properties, table_id
-        ),
-        original_fragments=fragments_in_lance,
-    )
+    _commit_columns(lance_ds, op, snapshot, retry=True)
 
 
 _UPDATE_METADATA_COLUMNS = {"_rowaddr", "_fragid", "_rowid"}

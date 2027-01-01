@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Iterator
-from functools import partial
-from typing import TYPE_CHECKING, Any, Optional, cast
+from functools import cached_property, partial
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -13,12 +13,7 @@ from ray.data.context import DataContext
 from ray.data.datasource import Datasource
 from ray.data.datasource.datasource import ReadTask
 
-from .utils import (
-    array_split,
-    get_namespace_kwargs,
-    get_or_create_namespace,
-    with_resolved_uri,
-)
+from .utils import array_split, get_namespace_kwargs, has_namespace_params
 
 if TYPE_CHECKING:
     import lance
@@ -27,6 +22,225 @@ if TYPE_CHECKING:
 # pylance 15 returns Blob v2 bytes as LargeBinary with this unnamed extension
 # marker. A named Arrow extension carries ARROW:extension:name as well.
 _BLOB_V2_SCAN_METADATA = {b"ARROW:extension:metadata": b""}
+
+
+def _snapshot_timestamp(dataset: lance.LanceDataset) -> float:
+    # PyLance converts the stored timestamp to a local datetime. Compare
+    # instants even when the driver and worker use different time zones.
+    timestamp = dataset.get_version()["timestamp"]
+    return float(timestamp) if isinstance(timestamp, int) else timestamp.timestamp()
+
+
+def _snapshot_transaction(dataset: lance.LanceDataset) -> str:
+    transaction = dataset.read_transaction(dataset.version)
+    if transaction is None or not transaction.uuid:
+        raise ValueError("Cannot verify the table or branch snapshot")
+    return transaction.uuid
+
+
+class _FragmentSnapshot(NamedTuple):
+    uri: str
+    version: int
+    branch: str | None
+    transaction_id: str | None
+    timestamp: float | None
+    storage_options: dict[str, str] | None
+    caller_options: dict[str, str] | None
+    namespace_impl: str | None
+    namespace_properties: dict[str, str] | None
+    table_id: list[str] | None
+    managed_versioning: bool
+    base_store_params: dict[str, dict[str, Any]] | None
+    route: dict[str, str] | None = None
+    open_route: dict[str, str] | None = None
+
+    def open(
+        self,
+        manifest: bytes | None = None,
+        dataset_options: dict[str, Any] | None = None,
+        *,
+        for_commit: bool = False,
+    ) -> lance.LanceDataset:
+        import lance
+
+        from ._managed import dataset_open
+
+        kwargs = dict(dataset_options or {})
+        kwargs.pop("asof", None)
+        kwargs.update(
+            get_namespace_kwargs(
+                self.namespace_impl, self.namespace_properties, self.table_id
+            )
+        )
+        has_ns = has_namespace_params(self.namespace_impl, self.table_id)
+        named_snapshot = has_ns and (self.managed_versioning or self.branch is not None)
+        if has_ns:
+            from ._managed import guard_worker
+
+            kwargs = guard_worker(
+                kwargs,
+                self.storage_options,
+                self.route,
+                self.open_route,
+                self.caller_options if named_snapshot else None,
+            )
+        if for_commit and self.managed_versioning:
+            from ._managed import guard_publication
+
+            kwargs = guard_publication(kwargs, self.caller_options, self.route)
+        kwargs["storage_options"] = (
+            self.caller_options if named_snapshot else self.storage_options
+        )
+        if self.base_store_params:
+            kwargs["base_store_params"] = self.base_store_params
+        with dataset_open(kwargs):
+            if self.branch is None and not self.managed_versioning:
+                kwargs.update(
+                    uri=self.uri,
+                    version=self.version,
+                    serialized_manifest=manifest,
+                    namespace_client_managed_versioning=self.managed_versioning,
+                )
+                return lance.LanceDataset(**kwargs)
+            if not has_ns:
+                kwargs["uri"] = self.uri
+            if self.branch is None:
+                kwargs["version"] = self.version
+                planned = lance.dataset(**kwargs)
+            else:
+                # The namespace client is bound to the table root, including when
+                # the tag points into a branch with its own version numbers.
+                kwargs.pop("version", None)
+                root = lance.dataset(**kwargs)
+                planned = root.checkout_version((self.branch, self.version))
+        # A recreated table or branch can reuse the same name and version.
+        if (
+            planned.uri != self.uri
+            or planned._namespace_client_managed_versioning != self.managed_versioning
+            or _snapshot_timestamp(planned) != self.timestamp
+            or _snapshot_transaction(planned) != self.transaction_id
+        ):
+            raise ValueError("The table or branch snapshot changed after planning")
+        if named_snapshot:
+            from ._managed import same_route, storage_route, verify_managed_history
+
+            options = {
+                **(planned.initial_storage_options or {}),
+                **(planned._storage_options or {}),
+            }
+            # Compare the non-vending open route only: the vended refresh
+            # route never re-injects keys a dataset open dropped.
+            if not same_route(
+                storage_route(options), storage_route(self.storage_options)
+            ):
+                raise ValueError("The managed storage route changed after planning")
+            if for_commit and self.managed_versioning:
+                verify_managed_history(planned, kwargs, self.branch)
+        return planned
+
+
+def _plan_fragment_snapshot(
+    uri: str | None,
+    storage_options: dict[str, str] | None,
+    namespace_impl: str | None,
+    namespace_properties: dict[str, str] | None,
+    table_id: list[str] | None,
+    base_store_params: dict[str, dict[str, Any]] | None = None,
+    dataset_options: dict[str, Any] | None = None,
+) -> tuple[lance.LanceDataset, _FragmentSnapshot]:
+    import lance
+
+    table_id = table_id.copy() if table_id is not None else None
+    namespace_properties = dict(namespace_properties or {})
+    # A named open needs an initial mapping for PyLance to vend credentials.
+    if namespace_impl or storage_options is not None:
+        storage_options = dict(storage_options or {})
+    kwargs = dict(dataset_options or {})
+    kwargs.update(uri=uri, storage_options=storage_options)
+    namespace = get_namespace_kwargs(namespace_impl, namespace_properties, table_id)
+    has_ns = has_namespace_params(namespace_impl, table_id)
+    if has_ns:
+        from ._managed import guard_publication
+
+        # Both tag resolution and an unmanaged commit can refresh the
+        # planning handle's credentials before any worker is involved.
+        kwargs.update(guard_publication(namespace, storage_options))
+    if base_store_params:
+        base_store_params = {uri: dict(opts) for uri, opts in base_store_params.items()}
+        kwargs["base_store_params"] = base_store_params
+    version = kwargs.get("version")
+    branch = None
+    from ._managed import dataset_open
+
+    with dataset_open(kwargs):
+        if isinstance(version, str):
+            from lance_namespace import GetTableTagVersionRequest
+
+            kwargs.pop("version")
+            kwargs.pop("asof", None)
+            root = lance.dataset(**kwargs)
+            client = namespace.get("namespace_client")
+            if root._namespace_client_managed_versioning and client is not None:
+                # Every managed namespace resolves tags through the catalog, not
+                # only REST: storage may have no such tag, or point it at a
+                # different branch.
+                ref = client.get_table_tag_version(
+                    GetTableTagVersionRequest(id=table_id, tag=version)
+                )
+                branch, resolved_version = ref.branch, ref.version
+            else:
+                tag = root.tags.get(version)
+                branch, resolved_version = tag["branch"], tag["version"]
+            # A table's location may itself point to a branch. A tag on main
+            # must stay distinguishable from a version relative to that location.
+            branch = branch or "main"
+            planned = root.checkout_version((branch, resolved_version))
+        else:
+            planned = lance.dataset(**kwargs)
+    if planned._namespace_client_managed_versioning:
+        from ._managed import require_published
+
+        require_published(kwargs, planned.version, branch)
+    # PyLance extracts per-base options from its native store configuration.
+    # Keep the original base_<id> entries when recreating the worker store.
+    options = {
+        **(planned.initial_storage_options or {}),
+        **(planned._storage_options or {}),
+    }
+    route = None
+    open_route = None
+    if has_ns:
+        from ._managed import pin_storage_route
+
+        # A single vend_credentials probe seeds the refresh route shared by
+        # workers, publication and the planning handle itself; opens keep their
+        # own non-vending route.
+        client = kwargs.get("namespace_client")
+        route = getattr(client, "pinned_route", None)
+        if route is None:
+            route = pin_storage_route(planned, namespace)
+            pin_route = getattr(client, "pin_route", None)
+            if pin_route is not None:
+                pin_route(route)
+        learned = getattr(client, "_open_route", None)
+        open_route = dict(learned) if learned is not None else None
+    verify = branch is not None or planned._namespace_client_managed_versioning
+    return planned, _FragmentSnapshot(
+        planned.uri,
+        planned.version,
+        branch,
+        _snapshot_transaction(planned) if verify else None,
+        _snapshot_timestamp(planned) if verify else None,
+        options if has_ns else options or None,
+        storage_options,
+        namespace_impl,
+        namespace_properties,
+        table_id,
+        planned._namespace_client_managed_versioning,
+        base_store_params,
+        route,
+        open_route,
+    )
 
 
 class LanceDatasource(Datasource):
@@ -87,9 +301,6 @@ class LanceDatasource(Datasource):
         self._namespace_impl = namespace_impl
         self._namespace_properties = namespace_properties
 
-        # Construct namespace from impl and properties (cached per worker)
-        self._namespace = get_or_create_namespace(namespace_impl, namespace_properties)
-
         match = []
         match.extend(self.READ_FRAGMENTS_ERRORS_TO_RETRY)
         match.extend(DataContext.get_current().retried_io_errors)
@@ -102,33 +313,42 @@ class LanceDatasource(Datasource):
         self._fragment_ids = set(fragment_ids) if fragment_ids else None
         self._with_metadata = with_metadata
 
-        self._lance_ds: Optional[lance.LanceDataset] = None
+        self._snapshot: _FragmentSnapshot | None = None
         self._fragments: Optional[list[lance.LanceFragment]] = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        # Older Ray releases serialize the datasource along with grouped reads.
+        # PyLance pickles native handles without the namespace commit handler.
+        state = self.__dict__.copy()
+        plan = state.pop("_plan", None)
+        if plan is not None:
+            state["_snapshot"] = plan[1]
+        state["_fragments"] = None
+        return state
+
+    @cached_property
+    def _plan(self) -> tuple[lance.LanceDataset, _FragmentSnapshot]:
+        if self._snapshot is not None:
+            return self._snapshot.open(
+                dataset_options=self._dataset_options
+            ), self._snapshot
+        return _plan_fragment_snapshot(
+            self._uri,
+            self._storage_options,
+            self._namespace_impl,
+            self._namespace_properties,
+            self._table_id,
+            self._base_store_params,
+            self._dataset_options,
+        )
 
     @property
     def lance_dataset(self) -> lance.LanceDataset:
-        if self._lance_ds is None:
-            import lance
+        return self._plan[0]
 
-            dataset_options = self._dataset_options.copy()
-            dataset_options["uri"] = self._uri
-            dataset_options["storage_options"] = self._storage_options
-            ns_kwargs = get_namespace_kwargs(
-                self._namespace_impl, self._namespace_properties, self._table_id
-            )
-            dataset_options.update(ns_kwargs)
-            base_store_params_kwargs: dict[str, Any] = {}
-            if self._base_store_params:
-                base_store_params_kwargs = {
-                    "base_store_params": self._base_store_params
-                }
-            self._lance_ds = lance.dataset(
-                **dataset_options,
-                **base_store_params_kwargs,
-            )
-            if isinstance(dataset_options.get("version"), str):
-                self._lance_ds = with_resolved_uri(self._lance_ds)
-        return self._lance_ds
+    @property
+    def fragment_snapshot(self) -> _FragmentSnapshot:
+        return self._plan[1]
 
     @property
     def fragments(self) -> list[lance.LanceFragment]:
@@ -140,16 +360,6 @@ class LanceDatasource(Datasource):
                 ]
             self._fragments = fragments
         return self._fragments
-
-    def _get_storage_options(self) -> Optional[dict[str, str]]:
-        dataset = self.lance_dataset
-        try:
-            return dataset.initial_storage_options
-        except AttributeError:
-            # pylance < 5 only exposes the private attribute.
-            return cast(
-                Optional[dict[str, str]], getattr(dataset, "_storage_options", None)
-            )
 
     def _get_serialized_manifest(self) -> Optional[bytes]:
         try:
@@ -169,14 +379,12 @@ class LanceDatasource(Datasource):
         # We pass namespace_impl/properties/table_id instead of the provider object
         # because namespace objects are not serializable. Workers will reconstruct
         # the namespace and provider using these serializable parameters.
-        dataset_uri = self.lance_dataset.uri
-        dataset_version = self.lance_dataset.version
-        dataset_storage_options = self._get_storage_options()
-        serialized_manifest = self._get_serialized_manifest()
-        namespace_impl = self._namespace_impl
-        namespace_properties = self._namespace_properties
-        table_id = self._table_id
-        base_store_params = self._base_store_params
+        snapshot = self.fragment_snapshot
+        serialized_manifest = (
+            self._get_serialized_manifest()
+            if snapshot.branch is None and not snapshot.managed_versioning
+            else None
+        )
 
         for fragments in array_split(self.fragments, parallelism):
             if len(fragments) == 0:
@@ -224,14 +432,8 @@ class LanceDatasource(Datasource):
                 partial(
                     _read_fragments_with_retry,
                     fragment_ids,
-                    dataset_uri,
-                    dataset_version,
-                    dataset_storage_options,
+                    snapshot,
                     serialized_manifest,
-                    namespace_impl,
-                    namespace_properties,
-                    table_id,
-                    base_store_params,
                     self._scanner_options,
                     self._retry_params,
                     self._with_metadata,
@@ -260,38 +462,13 @@ class LanceDatasource(Datasource):
 
 def _read_fragments_with_retry(
     fragment_ids: list[int],
-    uri: str,
-    version: int,
-    storage_options: Optional[dict[str, str]],
+    snapshot: _FragmentSnapshot,
     manifest: Optional[bytes],
-    namespace_impl: Optional[str],
-    namespace_properties: Optional[dict[str, str]],
-    table_id: Optional[list[str]],
-    base_store_params: Optional[dict[str, dict[str, Any]]],
     scanner_options: dict[str, Any],
     retry_params: dict[str, Any],
     with_metadata: bool = False,
 ) -> Iterator[pa.Table]:
-    namespace_kwargs = get_namespace_kwargs(
-        namespace_impl, namespace_properties, table_id
-    )
-    base_store_params_kwargs: dict[str, Any] = {}
-    if base_store_params:
-        base_store_params_kwargs = {"base_store_params": base_store_params}
-
-    import lance
-
-    ds_kwargs: dict[str, Any] = {
-        "uri": uri,
-        "version": version,
-        "storage_options": storage_options,
-    }
-    if manifest is not None:
-        ds_kwargs["serialized_manifest"] = manifest
-    ds_kwargs.update(namespace_kwargs)
-    ds_kwargs.update(base_store_params_kwargs)
-
-    lance_ds = lance.LanceDataset(**ds_kwargs)
+    lance_ds = snapshot.open(manifest)
 
     return call_with_retry(
         partial(
