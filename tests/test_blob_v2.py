@@ -1753,7 +1753,11 @@ def test_blob_v2_range_plan_field_recursive_and_path_projection() -> None:
             "blob_a": "blob_a" if isinstance(columns, list) else "payload"
         }
 
-    for columns in ([" id ", "blob_a"], {"payload": "blob_a", "x": "`info.my-field`"}):
+    for columns in (
+        [" id ", "blob_a"],
+        {"payload": '"blob_a"'},
+        {"payload": "blob_a", "x": "`info.my-field`"},
+    ):
         with pytest.raises(ValueError, match="statically proven"):
             _resolve_blob_range_plan(schema, columns, {"blob_a": (0, 1)})
 

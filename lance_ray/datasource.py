@@ -472,7 +472,10 @@ def _direct_column_reference(expression: str, field_names: set[str]) -> Optional
 
 
 def _sql_path_parts(expression: str) -> Optional[list[str]]:
-    """Parse a dotted SQL path, allowing backticks per identifier segment."""
+    """Parse a dotted SQL path, allowing backticks per identifier segment.
+
+    PyLance treats double quotes as string literals, not quoted identifiers.
+    """
     text = expression.strip()
     if not text:
         return None
