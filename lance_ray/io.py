@@ -784,7 +784,14 @@ def _commit_columns(
             # its own error instead of PyLance's unknown-commit OSError.
             guard = getattr(destination, "_namespace_client", None)
             error = getattr(guard, "error", None)
-            if error is not None:
+            # Only PyLance's unknown-commit wrapper loses the guard's error.
+            # A real conflict or a staging failure must keep its own exception.
+            if (
+                error is not None
+                and isinstance(exc, OSError)
+                and not isinstance(exc, CommitConflictError)
+                and "Commit result for version" in str(exc)
+            ):
                 raise error from exc
             # A delete can change the deletion vector without changing fragment
             # IDs. Never replay the staged merge against a newer snapshot.

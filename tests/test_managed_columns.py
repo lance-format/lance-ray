@@ -1,8 +1,14 @@
 """Column backfills on tables whose namespace owns the version history."""
 
+import json
+import threading
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from shutil import copytree
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -13,6 +19,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 import ray
+from lance.commit import CommitConflictError
 from lance.namespace import DescribeTableRequest, RestAdapter
 from lance_ray import io, utils
 from lance_ray.datasource import LanceDatasource
@@ -391,8 +398,6 @@ def test_unmanaged_commit_checks_route(
 def test_untagged_refresh_checks_storage_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker: bool, redirect: bool
 ) -> None:
-    from types import SimpleNamespace
-
     props = {"root": str(tmp_path)}
     client = ln.connect("dir", props)
     lance.write_dataset(pa.table({"id": [1]}), namespace_client=client, table_id=["t"])
@@ -864,3 +869,229 @@ def test_commit_columns_probe_failure_keeps_original_error(
     )
     with pytest.raises(OSError, match="transient commit failure"):
         io._commit_columns(ds, Mock(), _retry_snapshot(ds), retry=True)
+
+
+class _RoutingHandler(BaseHTTPRequestHandler):
+    """Forward a REST catalog, answering describes with configurable options."""
+
+    def _forward(self) -> None:
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length) if length else b""
+        upstream: Any = self.server
+        target = f"http://127.0.0.1:{upstream.upstream_port}{self.path}"
+        request = urllib.request.Request(target, data=body or None, method=self.command)
+        for key, value in self.headers.items():
+            if key.lower() not in ("host", "content-length", "connection"):
+                request.add_header(key, value)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                payload = response.read()
+                status = response.status
+                headers = dict(response.headers.items())
+        except urllib.error.HTTPError as exc:
+            payload = exc.read()
+            status = exc.code
+            headers = dict(exc.headers.items())
+        if "/describe" in self.path and status == 200:
+            try:
+                vending = json.loads(body).get("vend_credentials") is True
+            except (ValueError, AttributeError):
+                vending = False
+            options = upstream.state["vend" if vending else "open"]
+            if options:
+                data = json.loads(payload)
+                data["storage_options"] = dict(options)
+                payload = json.dumps(data).encode()
+        self.send_response(status)
+        for key, value in headers.items():
+            if key.lower() not in ("content-length", "transfer-encoding", "connection"):
+                self.send_header(key, value)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _forward
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+@pytest.fixture
+def routed_rest(tmp_path: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+    with RestAdapter(
+        "dir",
+        {"root": str(tmp_path), "table_version_tracking_enabled": "true"},
+        port=0,
+    ) as server:
+        proxy: Any = ThreadingHTTPServer(("127.0.0.1", 0), _RoutingHandler)
+        proxy.upstream_port = server.port
+        state: dict[str, dict[str, str]] = {"open": {}, "vend": {}}
+        proxy.state = state
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        props = {"uri": f"http://127.0.0.1:{proxy.server_address[1]}"}
+        client = ln.connect("rest", props)
+        lance.write_dataset(
+            pa.table({"id": [1, 2]}), namespace_client=client, table_id=["t"]
+        )
+        # Both driver and Ray workers reach the same catalog over the wire.
+        state["open"] = {
+            "aws_region": "us-east-1",
+            "token": "old",
+            "expires_at_millis": "1",
+        }
+        state["vend"] = {"token": "new"}
+        try:
+            yield (
+                dict(namespace_impl="rest", namespace_properties=props, table_id=["t"]),
+                state,
+            )
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            thread.join(timeout=5)
+
+
+@ray.remote
+def _worker_refresh(snapshot: Any) -> dict[str, Any]:
+    options: dict[str, Any] = snapshot.open().latest_storage_options()
+    return options
+
+
+def test_worker_open_enforces_route_over_wire(routed_rest: Any) -> None:
+    args, state = routed_rest
+    source = LanceDatasource(**args)
+    assert source.fragment_snapshot.route == {"aws_region": "us-east-1"}
+    assert [row["id"] for row in lr.read_lance(**args).take_all()] == [1, 2]
+    state["open"]["aws_region"] = "us-west-2"
+    with pytest.raises(Exception, match="The managed snapshot storage route changed"):
+        read_datasource(source).take_all()
+
+
+def test_add_columns_worker_enforces_route_over_wire(
+    routed_rest: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args, state = routed_rest
+    map_async = Pool.map_async
+
+    def redirect_before_workers(
+        self: Any, func: Any, iterable: Any, *rest: Any, **kwargs: Any
+    ) -> Any:
+        state["open"]["aws_region"] = "us-west-2"
+        return map_async(self, func, iterable, *rest, **kwargs)
+
+    monkeypatch.setattr(Pool, "map_async", redirect_before_workers)
+    with pytest.raises(Exception, match="The managed snapshot storage route changed"):
+        lr.add_columns(transform={"extra": "id + 100"}, concurrency=1, **args)
+
+
+def test_worker_refresh_enforces_route_over_wire(routed_rest: Any) -> None:
+    args, state = routed_rest
+    snapshot = LanceDatasource(**args).fragment_snapshot
+    refreshed = ray.get(_worker_refresh.remote(snapshot))
+    assert refreshed["token"] == "new"
+    assert refreshed["aws_region"] == "us-east-1"
+    state["vend"]["aws_endpoint"] = "https://redirected.invalid"
+    with pytest.raises(
+        Exception, match="Credential refresh changed the planned storage route"
+    ):
+        ray.get(_worker_refresh.remote(snapshot))
+
+
+def test_planning_route_syncs_driver_refresh(
+    managed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args, client, _ = managed
+    describe = client.describe_table
+    vended = {"aws_region": "us-east-1", "token": "new", "expires_at_millis": "1"}
+
+    def respond(request: Any) -> Any:
+        response = describe(request)
+        vending = (
+            request["vend_credentials"]
+            if isinstance(request, dict)
+            else request.vend_credentials
+        )
+        response.storage_options = (
+            dict(vended)
+            if vending
+            else {"allow_http": "true", "token": "old", "expires_at_millis": "1"}
+        )
+        return response
+
+    monkeypatch.setattr(client, "describe_table", respond)
+    source = LanceDatasource(**args, storage_options={"allow_http": "true"})
+    snapshot = source.fragment_snapshot
+    handle = source.lance_dataset
+    assert snapshot.route == {"allow_http": "true", "aws_region": "us-east-1"}
+    guard = handle._namespace_client
+    assert guard is not None
+    assert guard.pinned_route == snapshot.route
+    refreshed = handle.latest_storage_options()
+    assert refreshed is not None
+    assert refreshed["token"] == "new"
+    vended["aws_endpoint"] = "https://b.invalid"
+    with pytest.raises(
+        Exception, match="Credential refresh changed the planned storage route"
+    ):
+        handle.latest_storage_options()
+
+
+def test_catalog_override_of_case_variant_caller_key(
+    managed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args, client, _ = managed
+    describe = client.describe_table
+
+    def respond(request: Any) -> Any:
+        response = describe(request)
+        response.storage_options = {"aws_region": "us-west-2", "token": "old"}
+        return response
+
+    monkeypatch.setattr(client, "describe_table", respond)
+    handle = LanceDatasource(
+        **args, storage_options={"AWS_REGION": "us-east-1"}
+    ).lance_dataset
+    options = {
+        **(handle.initial_storage_options or {}),
+        **(handle._storage_options or {}),
+    }
+    regions = [key for key in options if key.lower() == "aws_region"]
+    assert regions
+    assert {options[key] for key in regions} == {"us-west-2"}
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected", "message"),
+    [
+        ("unknown", ValueError, "guard refused"),
+        ("conflict", CommitConflictError, "conflict"),
+        ("storage", OSError, "storage write failed"),
+    ],
+)
+def test_commit_columns_unwraps_only_unknown_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    expected: type[Exception],
+    message: str,
+) -> None:
+    ds = lance.write_dataset(pa.table({"id": range(4)}), tmp_path / "t")
+    error = {
+        "unknown": OSError(
+            "Commit result for version 2 is unknown: the commit may "
+            "or may not have been applied"
+        ),
+        "conflict": CommitConflictError("conflict"),
+        "storage": OSError("storage write failed"),
+    }[failure]
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(fail))
+    destination: Any = SimpleNamespace(
+        _namespace_client=SimpleNamespace(error=ValueError("guard refused"))
+    )
+    with pytest.raises(expected, match=message):
+        io._commit_columns(destination, Mock(), _retry_snapshot(ds))

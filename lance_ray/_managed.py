@@ -21,7 +21,7 @@ _ROUTING_SUFFIXES = (
     "endpoint_url",
     "endpoint_url_s3",
     "endpoint_url_sts",
-    "aws_s3_express",
+    "s3_express",
     "virtual_hosted_style_request",
     "virtual_hosted_style",
     "enable_virtual_host_style",
@@ -119,6 +119,40 @@ def with_storage_route(
     return merged
 
 
+def _override_options(
+    base: dict[str, Any], override: dict[str, Any], message: str
+) -> dict[str, Any]:
+    """Overlay options case-insensitively; PyLance merges keys case-sensitively."""
+    _route_values({key: str(value) for key, value in base.items()}, message)
+    _route_values({key: str(value) for key, value in override.items()}, message)
+    merged = dict(base)
+    for key, value in override.items():
+        for existing in [k for k in merged if k != key and k.lower() == key.lower()]:
+            del merged[existing]
+        merged[key] = value
+    return merged
+
+
+def _normalize_case_variants(response: Any, caller: dict[str, Any] | None) -> Any:
+    # The catalog may override a caller key under a different spelling. Repeat
+    # that value under the caller's spelling so PyLance's case-sensitive overlay
+    # cannot leave both keys with different values in the merged options.
+    supplied = response.storage_options
+    if not caller or supplied is None:
+        return response
+    extras = {
+        caller_key: value
+        for caller_key in caller
+        for key, value in supplied.items()
+        if caller_key != key and caller_key.lower() == key.lower()
+    }
+    if not extras:
+        return response
+    response = copy(response)
+    response.storage_options = {**supplied, **extras}
+    return response
+
+
 def _inject_route(response: Any, route: dict[str, str]) -> Any:
     if response.storage_options is None or not route:
         return response
@@ -199,12 +233,16 @@ class _WorkerNamespace:
     def __init__(
         self,
         client: Any,
-        route: dict[str, str],
+        route: dict[str, str] | None,
         open_route: dict[str, str] | None = None,
+        caller_options: dict[str, str] | None = None,
     ):
         self._client = client
-        self._route = route
+        # None is unpinned; {} is a pinned empty route. Standard credential
+        # vending has no routing keys and must still reject a redirected refresh.
+        self._route = dict(route) if route is not None else None
         self._open_route = dict(open_route) if open_route is not None else None
+        self._caller_options = caller_options
         self._opening = 0
 
     def __getattr__(self, name: str) -> Any:
@@ -219,20 +257,23 @@ class _WorkerNamespace:
             self._opening -= 1
 
     def describe_table(self, request: Any) -> Any:
-        response = self._client.describe_table(request)
+        response = _normalize_case_variants(
+            self._client.describe_table(request), self._caller_options
+        )
         supplied = storage_route(response.storage_options)
-        if not self._route:
-            # Pin the first route the namespace exposes, including one only an
-            # on-demand vending response can return.
+        if self._route is None:
+            # Pin the first route the namespace exposes, including an empty one.
             self._route = supplied
         refresh = _vending(request) and (not self._opening or isinstance(request, dict))
         if refresh:
-            return _checked_options(response, self._route, refresh=True)
+            return _checked_options(response, self._route or {}, refresh=True)
         _check_open_route(
             supplied, self._open_route, "The managed snapshot storage route changed"
         )
         self._open_route = supplied
-        return _checked_options(response, self._route or {}, refresh=False)
+        if self._route:
+            return _checked_options(response, self._route, refresh=False)
+        return response
 
 
 def guard_worker(
@@ -240,6 +281,7 @@ def guard_worker(
     options: dict[str, str] | None,
     route: dict[str, str] | None = None,
     open_route: dict[str, str] | None = None,
+    caller_options: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if not namespace.get("namespace_client"):
         return namespace
@@ -247,7 +289,7 @@ def guard_worker(
     return {
         **namespace,
         "namespace_client": _WorkerNamespace(
-            namespace["namespace_client"], bound, open_route
+            namespace["namespace_client"], bound, open_route, caller_options
         ),
     }
 
@@ -365,7 +407,8 @@ class _CommitNamespace:
     ):
         self._client = client
         self._options = dict(options or {})
-        self._route: dict[str, str] | None = dict(route) if route else None
+        # None is unpinned; {} is a pinned empty route.
+        self._route: dict[str, str] | None = dict(route) if route is not None else None
         self._open_route: dict[str, str] | None = None
         self.planned: _Plan | None = None
         self._verified_version: int | None = None
@@ -385,40 +428,53 @@ class _CommitNamespace:
         finally:
             self._opening -= 1
 
+    @property
+    def pinned_route(self) -> dict[str, str] | None:
+        return self._route
+
+    def pin_route(self, route: dict[str, str]) -> None:
+        """Share the planned refresh route with the planning handle's provider."""
+        self._route = dict(route)
+
     def _ensure_route(self, response: Any) -> dict[str, str]:
-        if self._route:
+        # A non-vending open must not pin a partial route before planning has
+        # probed on-demand vending. Catalog values win over case-variant caller
+        # keys; internal case conflicts in either map are rejected here.
+        if self._route is not None:
             return self._route
-        base = dict(self._options)
+        message = "Conflicting storage route options"
+        base = _override_options(self._options, response.storage_options or {}, message)
         if self.planned is not None:
-            base.update(self.planned.route)
-        elif self._route is None:
-            # Before planning pins a route, learn the caller and catalog union.
-            # Catalog values win, matching the dataset's storage-option order.
-            base.update(response.storage_options or {})
-        route = storage_route(base)
-        if not route:
-            route = storage_route(response.storage_options)
-        if route or self._route is None:
-            # Pin the first non-empty route. An empty answer stays open to a
-            # later on-demand vending response instead of pinning "no route".
-            self._route = route
-        return route
+            base = _override_options(base, self.planned.route, message)
+        return storage_route(base)
 
     def describe_table(self, request: Any) -> Any:
-        response = self._client.describe_table(request)
+        response = _normalize_case_variants(
+            self._client.describe_table(request), self._options
+        )
         # Upstream PyLance sets vend_credentials on dataset opens too. Only a
         # native callback (dict) or a call outside an explicit open is a
         # credential refresh; opens validate the catalog's returned route
         # without re-injecting the planned route.
         refresh = _vending(request) and (not self._opening or isinstance(request, dict))
-        route = self._ensure_route(response)
-        if not refresh:
-            supplied = storage_route(response.storage_options)
-            _check_open_route(
-                supplied, self._open_route, "The managed snapshot storage route changed"
+        supplied = storage_route(response.storage_options)
+        if refresh:
+            candidate = (
+                self._route
+                if self._route is not None
+                else with_storage_route(self._ensure_route(response), supplied)
             )
-            self._open_route = supplied
-        return _checked_options(response, route, refresh=refresh)
+            checked = _checked_options(response, candidate, refresh=True)
+            if self._route is None:
+                self._route = candidate
+            return checked
+        _check_open_route(
+            supplied, self._open_route, "The managed snapshot storage route changed"
+        )
+        self._open_route = supplied
+        if self._route:
+            return _checked_options(response, self._route, refresh=False)
+        return response
 
     def create_table_version(self, request: Any) -> Any:
         # The native callback passes a dict, Python callers can use a model.

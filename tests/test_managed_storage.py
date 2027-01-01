@@ -58,6 +58,8 @@ def test_storage_route_covers_proxy_tls_and_routing_keys() -> None:
         "no_system_certificates": "false",
         "default_headers": '{"x":"1"}',
         "aws_s3_express": "true",
+        "s3_express": "true",
+        "base_3.s3_express": "true",
         "aws_endpoint_url_sts": "https://sts",
         "authority_host": "https://login",
         "service_url": "https://svc",
@@ -96,7 +98,7 @@ def test_worker_open_rejects_dropped_route() -> None:
         ]
     )
     client = SimpleNamespace(describe_table=lambda request: next(replies))
-    worker = _WorkerNamespace(client, {})
+    worker = _WorkerNamespace(client, None)
     worker.describe_table({"vend_credentials": False})
     with pytest.raises(ValueError, match="storage route"):
         worker.describe_table({"vend_credentials": False})
@@ -111,7 +113,7 @@ def test_vending_open_rejects_dropped_route(guard_type: Any) -> None:
         ]
     )
     client = SimpleNamespace(describe_table=lambda request: next(replies))
-    guard = guard_type(client, {})
+    guard = guard_type(client, None)
     with guard.opening():
         guard.describe_table(SimpleNamespace(vend_credentials=False))
         # Upstream PyLance can request credentials during a dataset open. That
@@ -143,7 +145,7 @@ def test_commit_namespace_pins_on_demand_route_case_insensitively() -> None:
         ]
     )
     client = SimpleNamespace(describe_table=lambda request: next(replies))
-    guard = _CommitNamespace(client, {})
+    guard = _CommitNamespace(client, None)
     # The PyLance 15 open is not a vending call and sees no routing key.
     guard.describe_table({"vend_credentials": False})
     first = guard.describe_table({"vend_credentials": True})
@@ -161,9 +163,64 @@ def test_commit_namespace_rejects_case_variant_route_change() -> None:
         ]
     )
     client = SimpleNamespace(describe_table=lambda request: next(replies))
-    guard = _CommitNamespace(client, {})
+    guard = _CommitNamespace(client, None)
     guard.describe_table({"vend_credentials": True})
     with pytest.raises(ValueError, match="storage route"):
+        guard.describe_table({"vend_credentials": True})
+
+
+@pytest.mark.parametrize("guard_type", [_WorkerNamespace, _CommitNamespace])
+def test_pinned_empty_route_rejects_refresh_injection(guard_type: Any) -> None:
+    response = SimpleNamespace(
+        storage_options={"token": "new", "aws_endpoint": "redirected"}
+    )
+    client = SimpleNamespace(describe_table=lambda request: response)
+    guard = (
+        _CommitNamespace(client, {}, {})
+        if guard_type is _CommitNamespace
+        else _WorkerNamespace(client, {})
+    )
+    # An STS catalog with no routing keys still pins "no route".
+    with pytest.raises(ValueError, match="Credential refresh changed"):
+        guard.describe_table({"vend_credentials": True})
+
+
+def test_worker_normalizes_case_variant_caller_keys() -> None:
+    response = SimpleNamespace(storage_options={"aws_region": "us-west-2"})
+    client = SimpleNamespace(describe_table=lambda request: response)
+    worker = _WorkerNamespace(
+        client, {"aws_region": "us-west-2"}, None, {"AWS_REGION": "us-east-1"}
+    )
+    # PyLance overlays storage options case-sensitively: give the caller's
+    # spelling the catalog value so no conflicting case-variant keys remain.
+    result = worker.describe_table({"vend_credentials": False})
+    assert result.storage_options["AWS_REGION"] == "us-west-2"
+
+
+def test_commit_namespace_catalog_overrides_case_variant_caller_key() -> None:
+    response = SimpleNamespace(
+        storage_options={"aws_region": "us-west-2", "token": "new"}
+    )
+    client = SimpleNamespace(describe_table=lambda request: response)
+    guard = _CommitNamespace(client, {"AWS_REGION": "us-east-1"})
+    result = guard.describe_table({"vend_credentials": True})
+    assert result.storage_options["AWS_REGION"] == "us-west-2"
+    assert guard.pinned_route is not None
+    assert {key.lower(): value for key, value in guard.pinned_route.items()} == {
+        "aws_region": "us-west-2"
+    }
+
+
+def test_commit_namespace_pin_route_rejects_driver_refresh_redirect() -> None:
+    response = SimpleNamespace(
+        storage_options={"aws_endpoint": "https://b.invalid", "token": "new"}
+    )
+    client = SimpleNamespace(describe_table=lambda request: response)
+    guard = _CommitNamespace(client, None)
+    assert guard.pinned_route is None
+    guard.pin_route({"aws_endpoint": "https://a.invalid"})
+    assert guard.pinned_route == {"aws_endpoint": "https://a.invalid"}
+    with pytest.raises(ValueError, match="Credential refresh changed"):
         guard.describe_table({"vend_credentials": True})
 
 

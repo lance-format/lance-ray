@@ -78,7 +78,11 @@ class _FragmentSnapshot(NamedTuple):
             from ._managed import guard_worker
 
             kwargs = guard_worker(
-                kwargs, self.storage_options, self.route, self.open_route
+                kwargs,
+                self.storage_options,
+                self.route,
+                self.open_route,
+                self.caller_options if named_snapshot else None,
             )
         if for_commit and self.managed_versioning:
             from ._managed import guard_publication
@@ -209,9 +213,16 @@ def _plan_fragment_snapshot(
         from ._managed import pin_storage_route
 
         # A single vend_credentials probe seeds the refresh route shared by
-        # workers and publication; opens keep their own non-vending route.
-        route = pin_storage_route(planned, namespace)
-        learned = getattr(kwargs.get("namespace_client"), "_open_route", None)
+        # workers, publication and the planning handle itself; opens keep their
+        # own non-vending route.
+        client = kwargs.get("namespace_client")
+        route = getattr(client, "pinned_route", None)
+        if route is None:
+            route = pin_storage_route(planned, namespace)
+            pin_route = getattr(client, "pin_route", None)
+            if pin_route is not None:
+                pin_route(route)
+        learned = getattr(client, "_open_route", None)
         open_route = dict(learned) if learned is not None else None
     verify = branch is not None or planned._namespace_client_managed_versioning
     return planned, _FragmentSnapshot(
