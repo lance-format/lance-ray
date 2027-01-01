@@ -56,7 +56,7 @@ def read_lance(
     uri: Optional[str] = None,
     *,
     table_id: Optional[list[str]] = None,
-    columns: Optional[list[str]] = None,
+    columns: Optional[list[str] | dict[str, str]] = None,
     filter: Optional[str] = None,
     storage_options: Optional[dict[str, Any]] = None,
     base_store_params: Optional[dict[str, dict[str, Any]]] = None,
@@ -69,6 +69,8 @@ def read_lance(
     concurrency: Optional[int] = None,
     override_num_blocks: Optional[int] = None,
     with_metadata: bool = False,
+    blob_ranges: Optional[dict[str, tuple[int, int]]] = None,
+    blob_io_buffer_size: Optional[int] = None,
 ) -> Dataset:
     """
     Create a :class:`~ray.data.Dataset` from a
@@ -97,7 +99,8 @@ def read_lance(
             must be provided.
         table_id: The table identifier as a list of strings. Must be provided together
             with namespace_impl and namespace_properties.
-        columns: The columns to read. By default, all columns are read.
+        columns: The columns to read, either a list of names or a mapping from
+            output names to SQL expressions. By default, all columns are read.
         filter: Read returns only the rows matching the filter. By default, no
             filter is applied.
         storage_options: Extra options that make sense for a particular storage
@@ -130,6 +133,28 @@ def read_lance(
             output. ``_rowaddr`` is a ``UInt64`` encoding ``(fragment_id << 32) |
             row_offset``. ``_fragid`` is the fragment ID derived from ``_rowaddr``.
             These columns are needed for :func:`add_columns_from`. Default is False.
+        blob_ranges: Opt-in byte-range reads for Blob v2 columns. Maps each
+            top-level Blob v2 column name in the Lance dataset to a constant
+            ``(offset, length)`` window read for every row. Keys are source column
+            names, not output aliases. Every projected Blob v2 column must be
+            listed, and each ranged column must be projected directly (an
+            unaliased column name or a direct alias such as
+            ``{"payload": "blob"}``). Other projected fields must be direct
+            columns or simple column paths; complex expressions and wildcards
+            are rejected because they cannot be proven free of Blob v2.
+            Legacy blob columns and nested Blob v2 columns are not supported
+            with ``blob_ranges``. Null blobs return
+            null, empty ranges on non-null blobs return ``b""``, and ranges on
+            non-null blobs must fit within the blob size or the read fails.
+            Ranged columns are returned as plain ``large_binary`` columns.
+            ``blob_handling`` and ``with_row_address`` cannot be set in
+            ``scanner_options``. Each worker materializes one batch of ranges at
+            a time per ranged column, so peak worker memory grows with the
+            requested bytes of a batch; lower ``scanner_options["batch_size"]``
+            to bound it. Default is None, which keeps full-payload reads.
+        blob_io_buffer_size: Positive integer overriding the I/O buffer size
+            pylance uses while materializing ``blob_ranges``. Requires
+            ``blob_ranges``. Default is None, which uses pylance's default.
 
     Returns:
         A :class:`~ray.data.Dataset` producing records read from the Lance dataset.
@@ -149,6 +174,8 @@ def read_lance(
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         with_metadata=with_metadata,
+        blob_ranges=blob_ranges,
+        blob_io_buffer_size=blob_io_buffer_size,
     )
 
     return cast(
