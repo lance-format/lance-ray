@@ -3,6 +3,7 @@ from collections.abc import Callable
 from typing import Any, Optional
 
 import lance
+from lance.commit import CommitConflictError
 from lance.lance import CompactionMetrics
 from lance.optimize import Compaction, CompactionOptions, CompactionTask
 from ray.util.multiprocessing import Pool
@@ -10,11 +11,72 @@ from ray.util.multiprocessing import Pool
 from .utils import (
     get_namespace_kwargs,
     get_or_create_namespace,
-    resolve_namespace_table,
     validate_uri_or_namespace,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _transaction_id(dataset: lance.LanceDataset) -> str:
+    from ._managed import snapshot_transaction_id
+
+    return snapshot_transaction_id(dataset)
+
+
+def _reopen_for_commit(
+    dataset: lance.LanceDataset,
+    transaction_id: str,
+    namespace: dict[str, Any],
+    storage_options: Optional[dict[str, str]],
+    route: Optional[dict[str, str]] = None,
+    open_route: Optional[dict[str, str]] = None,
+) -> lance.LanceDataset:
+    from ._managed import (
+        dataset_open,
+        guard_publication,
+        require_published,
+        same_route,
+        storage_route,
+        verify_managed_history,
+        with_storage_route,
+    )
+
+    # Check the planned version before the versioned open so a deleted or
+    # unpublished version cannot fall back to a storage manifest. Carry the
+    # planning open route so a catalog that drops it here is still rejected.
+    namespace = guard_publication(namespace, storage_options, route, open_route)
+    require_published(namespace, dataset.version)
+    # An on-demand route learned only from the vending probe has to bind the
+    # commit open as well; otherwise workers write through it while the commit
+    # reopens the base snapshot through the caller's default endpoint.
+    options = with_storage_route(storage_options, route)
+    with dataset_open(namespace):
+        current = lance.dataset(
+            version=dataset.version,
+            storage_options=options,
+            **namespace,
+        )
+    if (
+        not current._namespace_client_managed_versioning
+        or current.uri != dataset.uri
+        or not same_route(
+            storage_route(current.initial_storage_options),
+            route or storage_route(dataset.initial_storage_options),
+        )
+        or not same_route(
+            storage_route(current._storage_options),
+            route or storage_route(dataset._storage_options),
+        )
+        or current.lance_schema != dataset.lance_schema
+        or [f.metadata for f in current.get_fragments()]
+        != [f.metadata for f in dataset.get_fragments()]
+        or _transaction_id(current) != transaction_id
+    ):
+        raise ValueError("The managed snapshot changed during compaction")
+    # Run history checks on the reopened handle so expired planning-time
+    # credentials refresh through the guarded namespace client.
+    verify_managed_history(current, namespace)
+    return current
 
 
 def _handle_compaction_task(
@@ -23,6 +85,10 @@ def _handle_compaction_task(
     namespace_impl: Optional[str] = None,
     namespace_properties: Optional[dict[str, str]] = None,
     table_id: Optional[list[str]] = None,
+    managed_versioning: bool = False,
+    route: Optional[dict[str, str]] = None,
+    open_route: Optional[dict[str, str]] = None,
+    caller_options: Optional[dict[str, str]] = None,
 ) -> Callable[[CompactionTask], dict[str, Any]]:
     """
     Create a function to handle compaction task execution for use with Pool.
@@ -45,12 +111,22 @@ def _handle_compaction_task(
                 namespace_impl, namespace_properties, table_id
             )
 
-            # Load dataset
-            dataset = lance.LanceDataset(
-                dataset_uri,
-                storage_options=storage_options,
-                **namespace_kwargs,
-            )
+            from ._managed import dataset_open, guard_worker
+
+            if managed_versioning:
+                namespace_kwargs = guard_worker(
+                    namespace_kwargs, storage_options, route, open_route, caller_options
+                )
+            # Mark the open phase so a vending request from PyLance's dataset
+            # open validates the catalog route instead of acting as a refresh.
+            with dataset_open(namespace_kwargs):
+                dataset = lance.LanceDataset(
+                    dataset_uri,
+                    version=task.read_version if managed_versioning else None,
+                    namespace_client_managed_versioning=managed_versioning,
+                    storage_options=storage_options,
+                    **namespace_kwargs,
+                )
 
             logger.info(f"Executing compaction task for fragments {task.fragments}")
 
@@ -120,20 +196,31 @@ def compact_files(
     """
     validate_uri_or_namespace(uri, namespace_impl, table_id)
 
-    # Resolve URI and get storage options from namespace if provided
-    uri, merged_storage_options = resolve_namespace_table(
-        uri, storage_options, namespace_impl, namespace_properties, table_id
+    # The driver and workers must use the same target throughout planning.
+    table_id = table_id.copy() if table_id is not None else None
+    namespace_properties = (
+        namespace_properties.copy() if namespace_properties is not None else None
     )
+    # PyLance installs the namespace credential provider only with an
+    # initial options map, including when credentials are vended on demand.
+    storage_options = dict(storage_options or {})
 
-    namespace_kwargs = get_namespace_kwargs(
-        namespace_impl, namespace_properties, table_id
-    )
+    # A named open retains the namespace commit handler for the final rewrite.
+    namespace = get_namespace_kwargs(namespace_impl, namespace_properties, table_id)
+    from ._managed import dataset_open, guard_publication
 
-    # Load dataset
-    dataset = lance.LanceDataset(
-        uri,
-        storage_options=merged_storage_options,
-        **namespace_kwargs,
+    # Plan through a guarded handle so a planning-time refresh is validated and
+    # its route is shared with workers. The raw namespace stays unwrapped for
+    # _reopen_for_commit, which builds its own publication guard.
+    planning_namespace = guard_publication(namespace, storage_options)
+    with dataset_open(planning_namespace):
+        dataset = lance.dataset(
+            uri, storage_options=storage_options, **planning_namespace
+        )
+    transaction_id = (
+        _transaction_id(dataset)
+        if dataset._namespace_client_managed_versioning
+        else None
     )
 
     logger.info("Starting distributed compaction")
@@ -147,6 +234,30 @@ def compact_files(
         logger.info("No compaction tasks needed")
         return None
 
+    route: Optional[dict[str, str]] = None
+    open_route: Optional[dict[str, str]] = None
+    if transaction_id is not None:
+        from ._managed import pin_storage_route, verify_managed_history
+
+        # Reuse the route the guarded planning open learned, or probe on-demand
+        # vending once, then share it with the planning handle, workers and
+        # commit publication.
+        client = planning_namespace.get("namespace_client")
+        pinned = getattr(client, "pinned_route", None)
+        route = (
+            dict(pinned)
+            if pinned is not None
+            else pin_storage_route(dataset, planning_namespace)
+        )
+        pin_route = getattr(client, "pin_route", None)
+        if pinned is None and pin_route is not None:
+            pin_route(route)
+        learned = getattr(client, "_open_route", None)
+        open_route = dict(learned) if learned is not None else None
+        # Fail before workers write rewrite data if the catalog and storage
+        # already disagree or a physical manifest is unpublished.
+        verify_managed_history(dataset, planning_namespace)
+
     # Adjust num_workers if needed
     if num_workers > compaction_plan.num_tasks():
         num_workers = compaction_plan.num_tasks()
@@ -156,12 +267,29 @@ def compact_files(
     pool = Pool(processes=num_workers, ray_remote_args=ray_remote_args)
 
     # Create the task handler function
+    worker_storage_options: Optional[dict[str, str]]
+    if transaction_id is not None:
+        from ._managed import with_storage_route
+
+        worker_storage_options = with_storage_route(
+            {
+                **(dataset.initial_storage_options or {}),
+                **(dataset._storage_options or {}),
+            },
+            route,
+        )
+    else:
+        worker_storage_options = dataset._storage_options
     task_handler = _handle_compaction_task(
-        dataset_uri=uri,
-        storage_options=merged_storage_options,
+        dataset_uri=dataset.uri,
+        storage_options=worker_storage_options,
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
+        managed_versioning=dataset._namespace_client_managed_versioning,
+        route=route,
+        open_route=open_route,
+        caller_options=storage_options,
     )
 
     # Submit tasks using Pool.map_async
@@ -198,7 +326,26 @@ def compact_files(
     )
 
     # Step 4: Commit the compaction
-    metrics = Compaction.commit(dataset, rewrites, compaction_options)
+    if transaction_id is not None:
+        dataset = _reopen_for_commit(
+            dataset, transaction_id, namespace, storage_options, route, open_route
+        )
+    try:
+        metrics = Compaction.commit(dataset, rewrites, compaction_options)
+    except Exception as exc:
+        # A guard that refused publication before forwarding must surface its
+        # own error instead of PyLance's unknown-commit OSError. Genuine
+        # conflicts and post-rebase failures keep their own exception.
+        guard = getattr(dataset, "_namespace_client", None)
+        error = getattr(guard, "error", None)
+        if (
+            error is not None
+            and isinstance(exc, OSError)
+            and not isinstance(exc, CommitConflictError)
+            and "Commit result for version" in str(exc)
+        ):
+            raise error from exc
+        raise
 
     logger.info(f"Compaction completed successfully. Metrics: {metrics}")
 
