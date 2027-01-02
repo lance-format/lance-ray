@@ -1,6 +1,11 @@
 """Distributed compaction on tables whose namespace owns the version history."""
 
+import json
+import threading
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from shutil import copytree
 from types import SimpleNamespace
@@ -12,6 +17,7 @@ import lance_namespace as ln
 import lance_ray as lr
 import pyarrow as pa
 import pytest
+import ray
 from lance.namespace import (
     DescribeTableRequest,
     DescribeTableVersionRequest,
@@ -21,6 +27,7 @@ from lance.namespace import (
 from lance.optimize import Compaction, CompactionOptions
 from lance_namespace import CreateNamespaceRequest
 from lance_ray import compaction, utils
+from ray.util.multiprocessing import Pool
 
 
 @pytest.fixture
@@ -240,7 +247,9 @@ def test_compaction_checks_late_rebase_identity(
     monkeypatch.setattr(client, "describe_table_version", resolve)
     monkeypatch.setattr(Compaction, "commit", staticmethod(append_before_commit))
     if divergent:
-        with pytest.raises(OSError, match="Commit result for version 3 is unknown"):
+        # The guard's divergence error is unwrapped instead of surfacing as
+        # PyLance's ambiguous unknown-commit OSError.
+        with pytest.raises(ValueError, match="Catalog and storage disagree"):
             lr.compact_files(num_workers=1, **args)
         assert client.retrieve_ops_metrics()["create_table_version"] == 2
     else:
@@ -695,3 +704,297 @@ def test_managed_replay_watermark_checks_each_version_once(
     lookups.clear()
     _check_replay(dataset, namespace, None, 4)
     assert lookups == [4]
+
+
+class _RoutingHandler(BaseHTTPRequestHandler):
+    """Forward a REST catalog, answering describes with configurable options."""
+
+    def _forward(self) -> None:
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length) if length else b""
+        upstream: Any = self.server
+        target = f"http://127.0.0.1:{upstream.upstream_port}{self.path}"
+        request = urllib.request.Request(target, data=body or None, method=self.command)
+        for key, value in self.headers.items():
+            if key.lower() not in ("host", "content-length", "connection"):
+                request.add_header(key, value)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                payload = response.read()
+                status = response.status
+                headers = dict(response.headers.items())
+        except urllib.error.HTTPError as exc:
+            payload = exc.read()
+            status = exc.code
+            headers = dict(exc.headers.items())
+        if "/describe" in self.path and status == 200:
+            try:
+                vending = json.loads(body).get("vend_credentials") is True
+            except (ValueError, AttributeError):
+                vending = False
+            options = upstream.state["vend" if vending else "open"]
+            if options:
+                data = json.loads(payload)
+                data["storage_options"] = dict(options)
+                payload = json.dumps(data).encode()
+        self.send_response(status)
+        for key, value in headers.items():
+            if key.lower() not in ("content-length", "transfer-encoding", "connection"):
+                self.send_header(key, value)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _forward
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+@pytest.fixture
+def routed_rest(tmp_path: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+    with RestAdapter(
+        "dir",
+        {"root": str(tmp_path), "table_version_tracking_enabled": "true"},
+        port=0,
+    ) as server:
+        proxy: Any = ThreadingHTTPServer(("127.0.0.1", 0), _RoutingHandler)
+        proxy.upstream_port = server.port
+        state: dict[str, dict[str, str]] = {"open": {}, "vend": {}}
+        proxy.state = state
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        props = {"uri": f"http://127.0.0.1:{proxy.server_address[1]}"}
+        client = ln.connect("rest", props)
+        lance.write_dataset(
+            pa.table({"id": range(32)}),
+            namespace_client=client,
+            table_id=["t"],
+            max_rows_per_file=8,
+        )
+        # Both driver and Ray workers reach the same catalog over the wire.
+        state["open"] = {
+            "aws_region": "us-east-1",
+            "token": "old",
+            "expires_at_millis": "1",
+        }
+        state["vend"] = {"token": "new"}
+        try:
+            yield (
+                dict(namespace_impl="rest", namespace_properties=props, table_id=["t"]),
+                state,
+            )
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            thread.join(timeout=5)
+
+
+@ray.remote
+def _remote_worker_refresh(
+    uri: str, options: dict[str, str], props: dict[str, str]
+) -> dict[str, Any]:
+    # Runs in a separate Ray worker process: the catalog is only reachable
+    # through the HTTP proxy, so native refresh cannot reuse driver state.
+    from lance_ray._managed import guard_worker
+
+    namespace = guard_worker(
+        {"namespace_client": ln.connect("rest", props), "table_id": ["t"]}, options
+    )
+    dataset = lance.LanceDataset(uri, storage_options=options, **namespace)
+    latest: dict[str, Any] = dict(dataset.latest_storage_options() or {})
+    return latest
+
+
+def test_compaction_worker_open_enforces_route_over_wire(
+    routed_rest: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args, state = routed_rest
+    options = CompactionOptions(target_rows_per_fragment=32, num_threads=1)
+    # Change the catalog only after the driver finished planning, so the new
+    # route is first seen inside the remote Pool worker. Cover both the open
+    # and the vending answer: PyLance may request credentials during an open.
+    map_async = Pool.map_async
+
+    def redirect_before_workers(
+        self: Any, func: Any, iterable: Any, *rest: Any, **kwargs: Any
+    ) -> Any:
+        state["open"]["aws_region"] = "us-west-2"
+        state["vend"]["aws_region"] = "us-west-2"
+        return map_async(self, func, iterable, *rest, **kwargs)
+
+    monkeypatch.setattr(Pool, "map_async", redirect_before_workers)
+    with pytest.raises(Exception, match="storage route"):
+        lr.compact_files(num_workers=1, compaction_options=options, **args)
+
+
+def test_compaction_worker_refresh_enforces_route_over_wire(routed_rest: Any) -> None:
+    args, state = routed_rest
+    options = {"aws_region": "us-east-1", "token": "old", "expires_at_millis": "1"}
+    props = args["namespace_properties"]
+    uri = lance.dataset(namespace_client=ln.connect("rest", props), table_id=["t"]).uri
+    refreshed = ray.get(_remote_worker_refresh.remote(uri, options, props))
+    assert refreshed["token"] == "new"
+    assert refreshed["aws_region"] == "us-east-1"
+    state["vend"]["aws_endpoint"] = "https://redirected.invalid"
+    with pytest.raises(
+        Exception, match="Credential refresh changed the planned storage route"
+    ):
+        ray.get(_remote_worker_refresh.remote(uri, options, props))
+
+
+def test_compaction_falls_back_when_vending_unsupported(
+    managed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args, client = managed
+    rows = pa.table({"id": range(32)})
+    lance.write_dataset(
+        rows, namespace_client=client, table_id=["t"], max_rows_per_file=8
+    )
+    describe = client.describe_table
+
+    def no_vending(request: Any) -> Any:
+        vend = (
+            request.get("vend_credentials")
+            if isinstance(request, dict)
+            else request.vend_credentials
+        )
+        if vend:
+            raise ValueError("credential vending is not supported")
+        return describe(request)
+
+    monkeypatch.setattr(client, "describe_table", no_vending)
+    options = CompactionOptions(target_rows_per_fragment=32, num_threads=1)
+    result = lr.compact_files(num_workers=1, compaction_options=options, **args)
+    # Without on-demand vending the planning open and caller options bind the
+    # route instead of crashing every non-empty compaction.
+    assert result is not None and result.fragments_removed == 4
+
+
+def test_planning_probe_redirect_fails_before_pool(
+    managed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args, client = managed
+    lance.write_dataset(
+        pa.table({"id": range(32)}),
+        namespace_client=client,
+        table_id=["t"],
+        max_rows_per_file=8,
+    )
+    describe = client.describe_table
+
+    def redirect_on_vend(request: Any) -> Any:
+        response = describe(request)
+        vend = (
+            request.get("vend_credentials")
+            if isinstance(request, dict)
+            else request.vend_credentials
+        )
+        response.storage_options = {"aws_region": "us-west-2" if vend else "us-east-1"}
+        return response
+
+    def fail_pool(*pool_args: Any, **pool_kwargs: Any) -> Any:
+        pytest.fail("Pool started after a redirected planning probe")
+
+    monkeypatch.setattr(client, "describe_table", redirect_on_vend)
+    monkeypatch.setattr(compaction, "Pool", fail_pool)
+    with pytest.raises(ValueError, match="storage route"):
+        lr.compact_files(num_workers=1, **args)
+
+
+def test_preworker_replay_accepts_on_demand_route(
+    managed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args, client = managed
+    rows = pa.table({"id": range(32)})
+    named: dict[str, Any] = dict(namespace_client=client, table_id=["t"])
+    lance.write_dataset(rows, max_rows_per_file=8, **named)
+    route = {"aws_region": "us-east-1", "aws_endpoint": "https://a.invalid"}
+    describe = client.describe_table
+    plan = Compaction.plan
+
+    def on_demand(request: Any) -> Any:
+        response = describe(request)
+        vend = (
+            request.get("vend_credentials")
+            if isinstance(request, dict)
+            else request.vend_credentials
+        )
+        response.storage_options = (
+            {**route, "aws_session_token": "new"} if vend else None
+        )
+        return response
+
+    def append_after_plan(*plan_args: Any, **plan_kwargs: Any) -> Any:
+        planned = plan(*plan_args, **plan_kwargs)
+        # A concurrent managed commit forces the pre-worker replay to reopen
+        # physical manifests with the on-demand route and a caller option.
+        lance.write_dataset(pa.table({"id": [32]}), mode="append", **named)
+        return planned
+
+    monkeypatch.setattr(client, "describe_table", on_demand)
+    monkeypatch.setattr(Compaction, "plan", staticmethod(append_after_plan))
+    options = CompactionOptions(target_rows_per_fragment=32, num_threads=1)
+    result = lr.compact_files(
+        num_workers=1,
+        storage_options={"allow_http": "true"},
+        compaction_options=options,
+        **args,
+    )
+    assert result is not None and result.fragments_removed == 4
+    reader = lance.dataset(**named)
+    assert reader.to_table().sort_by("id")["id"].to_pylist() == [*range(32), 32]
+
+
+def test_commit_open_binds_on_demand_route(
+    managed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lance_ray._managed import storage_route
+
+    args, client = managed
+    rows = pa.table({"id": range(32)})
+    lance.write_dataset(
+        rows, namespace_client=client, table_id=["t"], max_rows_per_file=8
+    )
+    route = {"aws_region": "us-east-1", "aws_endpoint": "https://a.invalid"}
+    describe = client.describe_table
+
+    def on_demand(request: Any) -> Any:
+        response = describe(request)
+        vend = (
+            request.get("vend_credentials")
+            if isinstance(request, dict)
+            else request.vend_credentials
+        )
+        # Ordinary opens never expose a route; only the explicit vending probe
+        # does. Static caller credentials carry no expiry hint, so PyLance does
+        # not force a refresh that would inject the route on its own.
+        response.storage_options = (
+            {**route, "aws_session_token": "new"} if vend else None
+        )
+        return response
+
+    monkeypatch.setattr(client, "describe_table", on_demand)
+    commit = Compaction.commit
+    opened: list[dict[str, str]] = []
+
+    def capture_commit(dataset: Any, *commit_args: Any, **commit_kwargs: Any) -> Any:
+        opened.append(storage_route(dataset.initial_storage_options))
+        return commit(dataset, *commit_args, **commit_kwargs)
+
+    monkeypatch.setattr(Compaction, "commit", staticmethod(capture_commit))
+    options = CompactionOptions(target_rows_per_fragment=32, num_threads=1)
+    result = lr.compact_files(
+        num_workers=1,
+        storage_options={
+            "aws_access_key_id": "id",
+            "aws_secret_access_key": "secret",
+        },
+        compaction_options=options,
+        **args,
+    )
+    assert result is not None and result.fragments_removed == 4
+    assert opened
+    # The commit must reopen the base snapshot through the same route the
+    # workers used, not through the caller's route-less default endpoint.
+    assert opened[0] == route
